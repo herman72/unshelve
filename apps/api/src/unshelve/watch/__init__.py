@@ -11,6 +11,7 @@ The modules:
 - ``hide``: the secrets that the watcher holds, and ``hide_secrets``, which removes each secret
   from a text before the text leaves the watcher. ``scrub`` does it for each error text of an
   observation.
+- ``format``: durations, local times and dollars, as the page /stats writes them.
 
 This file imports nothing.
 """
