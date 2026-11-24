@@ -15,3 +15,10 @@ SECRET_PART_MIN: Final = 8
 # A reminder that is longer is cut. Telegram takes 4096 characters. The length is in UTF-16
 # code units, so an emoji counts 2.
 MESSAGE_CHARS: Final = 3500
+
+# The state.
+# Each time in the state is at least 0 and less than this time: 31 Dec 9999 00:00 UTC, in
+# seconds since 1970. So local_time can write each time of the state in each zone, also in
+# UTC+14 and UTC-12. In UTC+14, a time from 31 Dec 9999 10:00 UTC is in the year 10000, and
+# datetime stops at the year 9999.
+LAST_TIME: Final = 253402214400.0

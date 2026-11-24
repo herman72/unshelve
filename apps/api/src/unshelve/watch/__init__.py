@@ -1,8 +1,9 @@
 """The core of the watcher: it decides which message a person gets (docs/learn/55, issue #154).
 
 The core is pure. It reads no database, no network, no Telegram and no clock: a function that
-needs the time gets it as an argument. It imports only the standard library and pydantic. A
-test checks these rules (tests/watch/test_pure.py).
+needs the time gets it as an argument. It imports only the standard library, pydantic and
+structlog. Only ``state`` reads and writes a file, and only ``state`` logs. A test checks these
+rules (tests/watch/test_pure.py).
 
 The modules:
 
@@ -14,6 +15,7 @@ The modules:
 - ``format``: durations, local times and dollars, as the page /stats writes them.
 - ``results``: the result of a rule for one check: a finding, a clear or an unknown.
 - ``messages``: the three forms of a message: "needs a look", "fine again" and the reminder.
+- ``state``: what the watcher remembers from one check to the next, in one JSON file.
 
 This file imports nothing.
 """
