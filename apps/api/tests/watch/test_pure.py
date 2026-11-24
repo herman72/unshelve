@@ -134,7 +134,15 @@ IMPORTS = {
 DOES_IO = {"state.py"}
 # Each other module of the core, by name. The scans read each of them. A later part adds its
 # module here, so a new module is pure or does I/O by a choice that a person can see.
-PURE = {"__init__.py", "limits.py", "observations.py", "hide.py", "format.py"}
+PURE = {
+    "__init__.py",
+    "limits.py",
+    "observations.py",
+    "hide.py",
+    "format.py",
+    "results.py",
+    "messages.py",
+}
 
 # A separate Python: import each module of the core, then list each module that is loaded.
 PROBE = """
@@ -152,6 +160,8 @@ GRAPH: dict[str, set[str]] = {
     "observations": set(),
     "hide": {"limits", "observations"},
     "format": set(),
+    "results": set(),
+    "messages": {"limits", "format"},
 }
 
 
