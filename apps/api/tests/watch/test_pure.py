@@ -1,6 +1,6 @@
-"""The core of the watcher is pure: it loads no driver of a service, reads no clock, and does
-no I/O. It uses only the modules and the builtins on a list. Only state.py may read and write a
-file, and log (docs/learn/55)."""
+"""The core of the watcher is pure: it loads no driver of a service, reads no clock and no zone of
+the computer, and does no I/O. It uses only the modules and the builtins on a list. Only state.py
+may read and write a file, and log (docs/learn/55)."""
 
 import ast
 import builtins
@@ -39,6 +39,14 @@ CLOCKS = {
 }
 # The same functions as values: another module can hold them, as pydantic.types holds datetime.
 CLOCK_VALUES = [pkgutil.resolve_name(name) for name in sorted(CLOCKS)]
+# The names of these functions. The core may hold the class datetime, for a time that is an
+# argument. So an attribute with such a name is a clock on any value, also on a value that the
+# scan cannot name, such as the result of a call.
+CLOCK_ATTRIBUTES = {name.rsplit(".", 1)[1] for name in CLOCKS}
+# These methods read the zone of the computer (the variable TZ and the file /etc/localtime) when
+# they get no zone, or the zone None: fromtimestamp(at) and astimezone(). The core gets the zone
+# as an argument. The number is the place of the zone among the arguments.
+ZONE_ARGUMENTS = {"fromtimestamp": 1, "astimezone": 0}
 # The methods of Path that read or write the disk.
 PATH_IO = {
     "open",
@@ -112,7 +120,9 @@ OTHER_BUILTINS = BUILTINS - PURE_BUILTINS
 IMPORTS = {
     "collections.abc",
     "dataclasses",
+    "datetime",
     "decimal",
+    "math",
     "re",
     "typing",
     "unicodedata",
@@ -122,6 +132,9 @@ IMPORTS = {
 }
 # The one module that reads and writes the state file, and logs. It may import more.
 DOES_IO = {"state.py"}
+# Each other module of the core, by name. The scans read each of them. A later part adds its
+# module here, so a new module is pure or does I/O by a choice that a person can see.
+PURE = {"__init__.py", "limits.py", "observations.py", "hide.py", "format.py"}
 
 # A separate Python: import each module of the core, then list each module that is loaded.
 PROBE = """
@@ -131,6 +144,15 @@ for name in sys.argv[1:]:
     importlib.import_module(name)
 print("\\n".join(sorted(sys.modules)))
 """
+# The modules of the core that each module may import, by the import graph of the core
+# (docs/learn/55). A later part adds the row of its module.
+GRAPH: dict[str, set[str]] = {
+    "__init__": set(),
+    "limits": set(),
+    "observations": set(),
+    "hide": {"limits", "observations"},
+    "format": set(),
+}
 
 
 def _files() -> list[Path]:
@@ -220,11 +242,47 @@ def _clocks(source: str) -> list[str]:
         if isinstance(node, ast.Import | ast.ImportFrom):
             if any(_under(module, CLOCK_MODULES) for module in _imported(node)):
                 found.append(_where(node))
-        elif _getattr_by_text(node) or (
-            isinstance(node, ast.Attribute) and _is_clock(_full_name(node, names))
+        elif (
+            _getattr_by_text(node)
+            or _getattr_of_datetime(node, names)
+            or (
+                isinstance(node, ast.Attribute)
+                and (node.attr in CLOCK_ATTRIBUTES or _is_clock(_full_name(node, names)))
+            )
         ):
             found.append(_where(node))
     return found
+
+
+def _getattr_of_datetime(node: ast.AST, names: dict[str, str]) -> bool:
+    """A call of getattr on the module datetime or on a class of it, with any name: the name can
+    be ``"now"`` in a variable."""
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "getattr"
+        and len(node.args) >= 1
+        and _owner(_value(_full_name(node.args[0], names))) == "datetime"
+    )
+
+
+def _without_zone(node: ast.AST) -> bool:
+    """A call that reads the zone of the computer, on any value: ``datetime.fromtimestamp(at)``,
+    ``date.fromtimestamp(at)``, ``moment.astimezone()``, or the zone None in its place."""
+    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+        return False
+    place = ZONE_ARGUMENTS.get(node.func.attr)
+    if place is None:
+        return False
+    zones = [keyword.value for keyword in node.keywords if keyword.arg == "tz"]
+    if len(node.args) > place:
+        zones.append(node.args[place])
+    return all(isinstance(zone, ast.Constant) and zone.value is None for zone in zones)
+
+
+def _zones(source: str) -> list[str]:
+    """Each place in ``source`` that reads the zone of the computer."""
+    return [_where(node) for node in ast.walk(ast.parse(source)) if _without_zone(node)]
 
 
 def _is_clock(name: str | None) -> bool:
@@ -344,6 +402,22 @@ def _drivers(source: str) -> list[str]:
     return [_where(node) for node in ast.walk(ast.parse(source)) if _loads_a_module(node)]
 
 
+def _core(source: str) -> set[str]:
+    """Each module of the core that ``source`` reaches at run time, by an import or by a name:
+    ``from unshelve.watch.format import duration`` reaches format. The body of ``if
+    TYPE_CHECKING:`` does not count: it never runs."""
+    tree = ast.parse(source)
+    names = _bound(tree)
+    found: set[str] = set()
+    for node in _runtime(tree, names):
+        if isinstance(node, ast.Import | ast.ImportFrom):
+            found.update(_imported(node))
+        elif isinstance(node, ast.Name | ast.Attribute):
+            found.add(_full_name(node, names) or "")
+    prefix = "unshelve.watch."
+    return {name.removeprefix(prefix).split(".")[0] for name in found if name.startswith(prefix)}
+
+
 def test_the_core_loads_no_driver_and_no_other_part_of_unshelve() -> None:
     modules = _modules()
     assert modules, f"no modules in {WATCH}"
@@ -375,6 +449,12 @@ def test_the_core_reads_no_clock() -> None:
     assert found == []
 
 
+def test_the_core_reads_no_zone_of_the_computer() -> None:
+    found = [f"{file.name}:{where}" for file in _files() for where in _zones(_source(file))]
+
+    assert found == []
+
+
 def test_only_the_state_module_does_io() -> None:
     files = [file for file in _files() if file.name not in DOES_IO]
     found = [f"{file.name}:{where}" for file in files for where in _io(_source(file))]
@@ -389,12 +469,33 @@ def test_the_core_imports_only_the_modules_on_the_list() -> None:
     assert found == []
 
 
+def test_each_module_of_the_core_is_pure_or_does_io_by_name() -> None:
+    names = {file.name for file in _files()}
+
+    assert names - DOES_IO == PURE
+
+
 def test_the_package_file_imports_nothing() -> None:
     tree = ast.parse(_source(WATCH / "__init__.py"))
 
     assert [
         _where(node) for node in ast.walk(tree) if isinstance(node, ast.Import | ast.ImportFrom)
     ] == []
+
+
+def test_only_the_state_module_is_on_the_list_of_io() -> None:
+    # The scans of I/O and of imports skip each module on the list. A module that moves from
+    # PURE to DOES_IO keeps `names - DOES_IO == PURE` true, so this list has its own test.
+    assert {"state.py"} == DOES_IO
+
+
+def test_each_module_of_the_core_imports_only_the_modules_of_its_row() -> None:
+    reached = {file.stem: _core(_source(file)) for file in _files()}
+
+    assert set(reached) == set(GRAPH)
+    assert {name: found - GRAPH[name] for name, found in reached.items()} == {
+        name: set() for name in GRAPH
+    }
 
 
 def test_each_value_type_of_the_core_is_frozen_and_has_slots() -> None:
@@ -436,16 +537,60 @@ def test_each_value_type_of_the_core_is_frozen_and_has_slots() -> None:
         # pydantic.types imports the class datetime, so the clock is an attribute of it.
         "import pydantic.types\npydantic.types.datetime.now()",
         "from pydantic import types\ntypes.datetime.now()",
+        # The clock of a value that the scan cannot name, and a name of a clock in a variable.
+        "from pydantic.types import datetime\ndatetime.fromtimestamp(0).now()",
+        "from datetime import datetime\nmoment = datetime.fromtimestamp(at, zone)\nmoment.today()",
+        "from pydantic.types import datetime\ngetattr(datetime, NOW)()",
+        "import datetime\ngetattr(datetime.date, name)()",
+        "import datetime\ngetattr(datetime, name).now()",
     ],
 )
 def test_the_clock_scan_finds_a_clock_by_any_name(source: str) -> None:
     assert _clocks(source) != []
 
 
-def test_the_clock_scan_lets_a_time_that_is_an_argument_pass() -> None:
-    source = "from datetime import UTC, datetime\ndatetime.fromtimestamp(now, UTC)"
-
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from datetime import UTC, datetime\ndatetime.fromtimestamp(now, UTC)",
+        "local_time(at, now=now, zone=zone)",
+        "getattr(settings, name)",
+    ],
+)
+def test_the_clock_scan_lets_a_time_that_is_an_argument_pass(source: str) -> None:
     assert _clocks(source) == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from datetime import datetime\ndatetime.fromtimestamp(at)",
+        "from datetime import datetime\nf'{datetime.fromtimestamp(at):%H:%M}'",
+        "from datetime import date\ndate.fromtimestamp(at)",
+        "from datetime import datetime\ndatetime.fromtimestamp(at, None)",
+        "from datetime import datetime\ndatetime.fromtimestamp(at, tz=None)",
+        "from datetime import datetime\ndatetime.fromtimestamp(at, zone).astimezone()",
+        "moment.astimezone(None)",
+        "moment.astimezone(tz=None)",
+    ],
+)
+def test_the_zone_scan_finds_the_zone_of_the_computer(source: str) -> None:
+    assert _zones(source) != []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from datetime import UTC, datetime\ndatetime.fromtimestamp(now, UTC)",
+        "from datetime import datetime\ndatetime.fromtimestamp(at, zone)",
+        "from datetime import datetime\ndatetime.fromtimestamp(at, tz=zone)",
+        "moment.astimezone(zone)",
+        "moment.astimezone(tz=zone)",
+        "local_time(at, now=now, zone=zone)",
+    ],
+)
+def test_the_zone_scan_lets_a_zone_that_is_an_argument_pass(source: str) -> None:
+    assert _zones(source) == []
 
 
 @pytest.mark.parametrize(
@@ -530,8 +675,6 @@ def test_the_io_scan_lets_pure_code_pass(source: str) -> None:
         # import_module, datetime and Path.
         "import pydantic.fields\npydantic.fields.warn(text)",
         "import pydantic\npydantic.import_module('sqlalchemy')",
-        "from pydantic.types import datetime\ndatetime.fromtimestamp(0).now()",
-        "from pydantic.types import datetime\ngetattr(datetime, NOW)()",
         "import pydantic.types\npydantic.types.Path.cwd()",
         "import pydantic.types\npydantic.types.Path.replace(source, target)",
         # An import of a module binds its package too, and the package holds other modules:
@@ -540,6 +683,9 @@ def test_the_io_scan_lets_pure_code_pass(source: str) -> None:
         "import collections.abc\ndef load():\n    return collections._sys.modules['importlib']",
         "import urllib.parse\nurllib.request.urlopen(url)",
         "import unshelve.watch.limits\nunshelve.config.Settings()",
+        # ZoneInfo reads the file of a zone from the disk. The core gets the zone as an argument.
+        "from zoneinfo import ZoneInfo\nZoneInfo('Europe/Helsinki')",
+        "import zoneinfo\nzoneinfo.ZoneInfo(name)",
     ],
 )
 def test_the_import_scan_finds_each_module_that_is_not_on_the_list(source: str) -> None:
@@ -565,10 +711,28 @@ def test_the_import_scan_finds_each_module_that_is_not_on_the_list(source: str) 
         "import decimal\ndecimal.getcontext().prec",
         "from pydantic import ValidationError\nValidationError",
         "from pydantic import ValidationInfo\nValidationInfo",
+        # A local time from a time and a zone that are arguments, and a round half up.
+        "from datetime import datetime\ndatetime.fromtimestamp(at, zone).date()",
+        "import math\nmath.floor(seconds + 0.5)",
+        "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from zoneinfo import ZoneInfo",
     ],
 )
 def test_the_import_scan_lets_the_modules_on_the_list_pass(source: str) -> None:
     assert _imports(source) == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from datetime import datetime\ndatetime.now()",
+        "import datetime\ndatetime.date.today()",
+    ],
+)
+def test_a_clock_of_a_module_on_the_list_is_still_found(source: str) -> None:
+    # datetime is on the list for a time that is an argument. The clock scan still finds each
+    # function of it that reads a clock.
+    assert _imports(source) == []
+    assert _clocks(source) != []
 
 
 @pytest.mark.parametrize(
@@ -592,3 +756,38 @@ def test_the_driver_scan_finds_each_way_to_load_a_driver(source: str) -> None:
 
 def test_the_driver_scan_lets_other_imports_pass() -> None:
     assert _drivers("from urllib.parse import quote\nimport pydantic") == []
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param("from unshelve.watch.format import duration", {"format"}, id="from a module"),
+        pytest.param("from unshelve.watch import state", {"state"}, id="from the package"),
+        pytest.param("import unshelve.watch.limits as lim", {"limits"}, id="an import as"),
+        pytest.param("import unshelve\nunshelve.watch.hide.scrub", {"hide"}, id="by a name"),
+        pytest.param(
+            "def scrub():\n    from unshelve.watch.state import load", {"state"}, id="in a function"
+        ),
+        pytest.param(
+            "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n"
+            "    from unshelve.watch.state import load",
+            set[str](),
+            id="only for the type checker",
+        ),
+        pytest.param(
+            "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    pass\nelse:\n"
+            "    from unshelve.watch.state import load",
+            {"state"},
+            id="in the else of the type checker",
+        ),
+        pytest.param(
+            "import re\nfrom unshelve.config import Settings",
+            set[str](),
+            id="no module of the core",
+        ),
+    ],
+)
+def test_the_graph_scan_finds_each_module_of_the_core_that_a_source_reaches(
+    source: str, expected: set[str]
+) -> None:
+    assert _core(source) == expected
