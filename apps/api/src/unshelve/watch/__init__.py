@@ -12,6 +12,8 @@ The modules:
   from a text before the text leaves the watcher. ``scrub`` does it for each error text of an
   observation.
 - ``format``: durations, local times and dollars, as the page /stats writes them.
+- ``results``: the result of a rule for one check: a finding, a clear or an unknown.
+- ``messages``: the three forms of a message: "needs a look", "fine again" and the reminder.
 
 This file imports nothing.
 """
