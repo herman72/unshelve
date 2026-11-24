@@ -132,6 +132,23 @@ IMPORTS = {
 }
 # The one module that reads and writes the state file, and logs. It may import more.
 DOES_IO = {"state.py"}
+# The state module, and the names of it that a pure module may use: the models, their error, and
+# the functions that change a state into a text and back. Each other name, such as save, load
+# or the logger log, reads or writes the file or logs.
+STATE = "unshelve.watch.state"
+STATE_PURE = {
+    "WatchState",
+    "Alert",
+    "Notice",
+    "Memory",
+    "Message",
+    "Phase",
+    "Kind",
+    "BrokenStateError",
+    "empty",
+    "dumps",
+    "loads",
+}
 # Each other module of the core, by name. The scans read each of them. A later part adds its
 # module here, so a new module is pure or does I/O by a choice that a person can see.
 PURE = {
@@ -162,6 +179,7 @@ GRAPH: dict[str, set[str]] = {
     "format": set(),
     "results": set(),
     "messages": {"limits", "format"},
+    "state": {"limits"},
 }
 
 
@@ -399,6 +417,29 @@ def _imports(source: str) -> list[str]:
     return found
 
 
+def _state_io(source: str) -> list[str]:
+    """Each place in ``source`` that reaches a name of the state module that is not on the list,
+    such as ``from unshelve.watch.state import save``, or ``state.load(path)`` after ``from
+    unshelve.watch import state``. Also the module itself as a value, such as ``getattr(state,
+    name)``: the scan cannot see which name such a place reaches."""
+    tree = ast.parse(source)
+    names = _bound(tree)
+    owners = {node.value for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+    found: list[str] = []
+    for node in _runtime(tree, names):
+        if isinstance(node, ast.ImportFrom) and node.module == STATE:
+            if any(alias.name not in STATE_PURE for alias in node.names):
+                found.append(_where(node))
+        elif isinstance(node, ast.Name | ast.Attribute):
+            name = _full_name(node, names) or ""
+            if (name == STATE and node not in owners) or (
+                name.startswith(f"{STATE}.")
+                and name.removeprefix(f"{STATE}.").split(".")[0] not in STATE_PURE
+            ):
+                found.append(_where(node))
+    return found
+
+
 def _loads_a_module(node: ast.AST) -> bool:
     """An import of a driver or of importlib, or a builtin that can load any module, also as a
     value and not only in a call."""
@@ -479,10 +520,35 @@ def test_the_core_imports_only_the_modules_on_the_list() -> None:
     assert found == []
 
 
+def test_the_core_uses_only_the_pure_names_of_the_state_module() -> None:
+    # save and load of the state module read and write a file, and log. A pure module that
+    # calls them does I/O, and the scans of I/O and of imports cannot see it.
+    files = [file for file in _files() if file.name not in DOES_IO]
+    found = [f"{file.name}:{where}" for file in files for where in _state_io(_source(file))]
+
+    assert found == []
+
+
+def test_each_pure_name_of_the_state_module_is_in_the_module() -> None:
+    state = importlib.import_module(STATE)
+
+    assert {name for name in STATE_PURE if not hasattr(state, name)} == set()
+    assert {"save", "load", "log"} & STATE_PURE == set()
+
+
 def test_each_module_of_the_core_is_pure_or_does_io_by_name() -> None:
     names = {file.name for file in _files()}
 
     assert names - DOES_IO == PURE
+
+
+def test_the_state_module_does_io_and_logs() -> None:
+    # The state module is the only module that the scans of I/O and of imports skip. It
+    # needs it: it reads and writes the state file, and it logs.
+    source = _source(WATCH / "state.py")
+
+    assert _io(source) != []
+    assert _imports(source) != []
 
 
 def test_the_package_file_imports_nothing() -> None:
@@ -616,6 +682,10 @@ def test_the_zone_scan_lets_a_zone_that_is_an_argument_pass(source: str) -> None
         "path.rename(target=new)",
         "path.is_file()",
         "list(path.iterdir())",
+        # The steps of an atomic write.
+        "os.fsync(stream.fileno())",
+        "os.replace(name, path)",
+        "temporary.chmod(0o600)",
         # Each builtin that is not on the list, also as a value: it writes or reads a text, runs
         # code from a text, or reaches such a builtin.
         "input(text)",
@@ -693,6 +763,10 @@ def test_the_io_scan_lets_pure_code_pass(source: str) -> None:
         "import collections.abc\ndef load():\n    return collections._sys.modules['importlib']",
         "import urllib.parse\nurllib.request.urlopen(url)",
         "import unshelve.watch.limits\nunshelve.config.Settings()",
+        # A temporary file, and a log. Only the state module may write a file and log.
+        "import tempfile\ntempfile.mkstemp(dir=folder)",
+        "import structlog\nstructlog.get_logger().warning('watch.state_broken')",
+        "import contextlib\ncontextlib.suppress(OSError)",
         # ZoneInfo reads the file of a zone from the disk. The core gets the zone as an argument.
         "from zoneinfo import ZoneInfo\nZoneInfo('Europe/Helsinki')",
         "import zoneinfo\nzoneinfo.ZoneInfo(name)",
@@ -762,6 +836,47 @@ def test_a_clock_of_a_module_on_the_list_is_still_found(source: str) -> None:
 )
 def test_the_driver_scan_finds_each_way_to_load_a_driver(source: str) -> None:
     assert _drivers(source) != []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from unshelve.watch.state import save",
+        "from unshelve.watch.state import WatchState, load as read",
+        "from unshelve.watch.state import log",
+        "from unshelve.watch.state import _write",
+        "from unshelve.watch.state import *",
+        "from unshelve.watch import state\nstate.load(path)",
+        "from unshelve.watch import state as memory\nmemory.save(path, value)",
+        "import unshelve.watch.state as st\nst.log.warning('watch.state_broken')",
+        "import unshelve.watch.limits\nunshelve.watch.state.save(path, value)",
+        "from unshelve import watch\nwatch.state.load(path)",
+        "from unshelve.watch import state\ngetattr(state, name)(path)",
+        "from unshelve.watch import state\nkeep(state, path)",
+        "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n"
+        "    from unshelve.watch.state import save\nsave(path, value)",
+    ],
+)
+def test_the_state_scan_finds_each_way_to_the_file_and_the_log(source: str) -> None:
+    assert _state_io(source) != []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from unshelve.watch.state import WatchState, Alert, Notice, Memory, Message, Phase, Kind",
+        "from unshelve.watch.state import BrokenStateError, dumps, empty, loads",
+        "from unshelve.watch import state\nstate.Phase.OPEN",
+        "from unshelve.watch import state\nstate.WatchState().model_copy(update={})",
+        "import unshelve.watch.state\nunshelve.watch.state.loads(text)",
+        "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n"
+        "    from unshelve.watch.state import save",
+        "from unshelve.watch.limits import MESSAGE_CHARS",
+        "save(path, value)",
+    ],
+)
+def test_the_state_scan_lets_the_pure_names_pass(source: str) -> None:
+    assert _state_io(source) == []
 
 
 def test_the_driver_scan_lets_other_imports_pass() -> None:
