@@ -1,6 +1,6 @@
 # 55. Who says that it stopped
 
-> Pull requests: [#155](https://github.com/herman72/unshelve/pull/155), and [#158](https://github.com/herman72/unshelve/pull/158) for part 3 · Issue: [#154](https://github.com/herman72/unshelve/issues/154) · Code: [`alive.py`](../../apps/api/src/unshelve/alive.py), [`queue/worker.py`](../../apps/api/src/unshelve/queue/worker.py), [`bot/runner.py`](../../apps/api/src/unshelve/bot/runner.py), the services `worker` and `bot` in [`deploy/compose.yaml`](../../deploy/compose.yaml), [`deploy/Dockerfile.api`](../../deploy/Dockerfile.api), [`watch/hide.py`](../../apps/api/src/unshelve/watch/hide.py), [`watch/limits.py`](../../apps/api/src/unshelve/watch/limits.py), [`watch/observations.py`](../../apps/api/src/unshelve/watch/observations.py) · Tests: [`test_alive.py`](../../apps/api/tests/test_alive.py), [`queue/test_worker_alive.py`](../../apps/api/tests/queue/test_worker_alive.py), [`bot/test_bot_alive.py`](../../apps/api/tests/bot/test_bot_alive.py), [`deploy/test_alive_compose.py`](../../apps/api/tests/deploy/test_alive_compose.py), [`watch/test_hide.py`](../../apps/api/tests/watch/test_hide.py), [`watch/test_pure.py`](../../apps/api/tests/watch/test_pure.py)
+> Pull requests: [#155](https://github.com/herman72/unshelve/pull/155), and [#158](https://github.com/herman72/unshelve/pull/158) for part 3 · Issue: [#154](https://github.com/herman72/unshelve/issues/154) · Code: [`alive.py`](../../apps/api/src/unshelve/alive.py), [`queue/worker.py`](../../apps/api/src/unshelve/queue/worker.py), [`bot/runner.py`](../../apps/api/src/unshelve/bot/runner.py), the services `worker` and `bot` in [`deploy/compose.yaml`](../../deploy/compose.yaml), [`deploy/Dockerfile.api`](../../deploy/Dockerfile.api), [`watch/hide.py`](../../apps/api/src/unshelve/watch/hide.py), [`watch/limits.py`](../../apps/api/src/unshelve/watch/limits.py), [`watch/observations.py`](../../apps/api/src/unshelve/watch/observations.py), [`watch/format.py`](../../apps/api/src/unshelve/watch/format.py), [`watch/results.py`](../../apps/api/src/unshelve/watch/results.py), [`watch/messages.py`](../../apps/api/src/unshelve/watch/messages.py), [`watch/state.py`](../../apps/api/src/unshelve/watch/state.py) · Tests: [`test_alive.py`](../../apps/api/tests/test_alive.py), [`queue/test_worker_alive.py`](../../apps/api/tests/queue/test_worker_alive.py), [`bot/test_bot_alive.py`](../../apps/api/tests/bot/test_bot_alive.py), [`deploy/test_alive_compose.py`](../../apps/api/tests/deploy/test_alive_compose.py), [`watch/test_hide.py`](../../apps/api/tests/watch/test_hide.py), [`watch/test_pure.py`](../../apps/api/tests/watch/test_pure.py), [`watch/test_format.py`](../../apps/api/tests/watch/test_format.py), [`watch/test_messages.py`](../../apps/api/tests/watch/test_messages.py), [`watch/test_state.py`](../../apps/api/tests/watch/test_state.py)
 
 ## In one minute
 
@@ -232,6 +232,107 @@ The quickstart asks for letters and digits only in the password, so the case of 
 
 **A comparison from daily life:** an office blacks out each name in a letter before the letter leaves the office. A name that the edge of the page cut in half gets a black bar too. The office cuts the letter to one page only after the black bars are on it.
 
+## 4. The watcher remembers in one file
+
+The watcher must remember some facts from one check to the next, also after a restart. Examples are the open alerts, their counters and the messages that wait. It keeps these facts in one JSON file, the *state file*. In this test run, the check at 09:13:00 saved the state `T1` of the tests ([`test_state.py`](../../apps/api/tests/watch/test_state.py)). The alert of the key was closing, and no message waited. Then the check at 09:14:00 started to save its new state. In the new state, the alert is closed, and the "fine again" message of `T1` waits. A power cut stopped the process before the rename:
+
+| Step | The files in the folder | What `load` gives |
+|---|---|---|
+| 1. The check at 09:13:00 saves its state | `state.json`: 980 bytes, `-rw-------` | the alert is `closing`, and no message waits |
+| 2. The check at 09:14:00 writes its state into a temporary file, then calls `fsync` | `state.json`: 980 bytes. `.state.json.x6dwfzq8.tmp`: 1281 bytes | the alert is `closing`, and no message waits |
+| 3. The power cut stops the process before the rename | the same two files | the alert is `closing`, and no message waits |
+
+The run simulated the power cut: it replaced `os.replace` with a function that ends the process at once. The temporary file holds the whole state of 09:14:00, but `load` reads only `state.json`. So after the power cut, `load` gives the state of 09:13:00, and this state is whole. The watcher loses the work of one check, not its memory.
+
+The same run also wrote the new state into `state.json` itself, and stopped after 640 of the 1281 bytes:
+
+| Step | The files in the folder | What `load` gives |
+|---|---|---|
+| The new state goes into `state.json` itself, and the power cut comes after 640 bytes | `state.json`: 640 bytes | an empty state, and the warning `watch.state_broken` with `error=ValidationError`. The file becomes `state.json.broken` |
+
+Half a file is not JSON. So without the temporary file, one power cut can make the watcher forget each open alert.
+
+**A comparison from daily life:** a person writes a new shopping list on a new sheet of paper. The person throws away the old sheet only when the new list is complete. If the phone rings during the write, the old list is still whole.
+
+**The rule: write, fsync, then rename.** An *atomic write* is a write that a reader sees completely or not at all. The function `save` does an atomic write in these steps:
+
+1. It makes a temporary file in the folder of the state file. The name of the temporary file starts with ".".
+2. It writes the JSON text into the temporary file. Then it calls `fsync`. *fsync* tells the operating system to put the bytes on the disk, not only in its memory.
+3. It sets the mode of the temporary file to 0600.
+4. It calls `os.replace`. This function gives the temporary file the name `state.json`, and it replaces the old file in the same step. In one folder, a rename is one step, so a reader finds the old file or the new file, never a part.
+5. If a step fails, `save` removes the temporary file, writes the warning `watch.state_not_saved`, and returns False. It never raises an `OSError`. The loop of the watcher (part 8) keeps the state in its memory and tries again at the next check.
+
+`alive.py` does steps 1 to 4 in part 1, with the mode 0644, and it also sets the time of the file.
+
+A text that UTF-8 cannot hold also gives False, and no file changes. An example is a *lone surrogate*, a code that is half of a pair in UTF-16. The JSON text `"\ud800"` gives one, so the error text of a service can hold one. In a test run, `save` gave False and the warning `watch.state_not_saved` with `error=PydanticSerializationError`. The next try fails too, while the text stays in the state.
+
+```mermaid
+flowchart LR
+    W["1. write the temporary file"] --> F["2. fsync"] --> M["3. mode 0600"] --> R["4. os.replace"]
+    F -. "a power cut" .-> Old["load gives the old state"]
+    R -. "a power cut" .-> Both["load gives the old state or the new state"]
+```
+
+The temporary file must be in the same folder. Between two file systems, a rename is not one step, and `os.replace` fails. A test checks the folder and the name of the temporary file at the rename.
+
+A power cut has two more effects:
+
+- The temporary file stays in the folder. `load` does not read it, because it has another name.
+- `save` does not call `fsync` on the folder. After a power cut just after the rename, `state.json` can hold the old state or the new state. Each of them is whole.
+
+**`save` checks its text before the write.** It reads its own text back with `loads`. If it does not get the same state, `save` gives False, and no file changes. A model checks each value when the code makes it, but `model_copy(update=...)` checks no value. So a bug can put NaN into a time, and JSON writes `null` for NaN. In a test run, the file held a state with `next_id` 5. Then `save` got a state with `next_id` 6 and NaN for `last_check_at`:
+
+| | `save` gives | Then `load` gives |
+|---|---|---|
+| Without the check | True. The file holds `"last_check_at":null` | `next_id` 6, and `None` for the time |
+| With the check | False, and the warning `watch.state_not_saved` with `error=BrokenStateError` | the old state with `next_id` 5 |
+
+**A file that `load` cannot use.** The function `load` never raises:
+
+- If the file is missing, `load` gives an empty state and the info line `watch.state_new`. This is the first start of the watcher.
+- If `load` cannot use the file, it gives an empty state and one warning `watch.state_broken`. It also renames the file to `state.json.broken`, so a person can look at it later. Examples are half a file, an empty file, a field that the state does not have, and the version 2. Other examples are bytes that are not UTF-8, and a file that the watcher has no right to read.
+
+The models of the state are *strict*: a value of a wrong type makes the file broken. For example, `{"next_id": "2"}` and `{"next_id": 2.0}` are broken, because `next_id` is a whole number. A time must be a finite number. JSON has no value for infinity, but the parser reads the word `Infinity`. The model refuses it, so `{"last_check_at": Infinity}` is broken too.
+
+A time must also be at least 0 and less than `LAST_TIME` (31 Dec 9999 00:00 UTC). With this bound, `local_time` can write each time in each zone. A time in milliseconds, such as `{"last_check_at": 1795504440000.0}`, is in the year 58867. Such a time also makes the file broken.
+
+The warning names the class of the error, for example `ValidationError`, and not the text of the error. The text of an error of pydantic quotes the file, and the file holds error texts. A property test gives `load` 500 files of random bytes, and no file makes `load` raise.
+
+**A copy is never replaced.** If `state.json.broken` is already there, `load` keeps it and does not rename the file. The next save then replaces the file. This rule keeps a good state after an error of the process, not of the file. In this test run, the state file was good (`next_id` 5), and `load` got the error "Too many open files" two times:
+
+| Step | The files in the folder | The warning |
+|---|---|---|
+| 1. `load` gets the error | `state.json.broken` | `watch.state_broken`, `error=OSError`, `copy=var/watch/state.json.broken` |
+| 2. The loop saves an empty state | `state.json`, `state.json.broken` | none |
+| 3. `load` gets the error again | `state.json`, `state.json.broken` | `watch.state_broken`, `error=OSError`, `copy=None` |
+
+After step 3, the copy still holds the good state with `next_id` 5. Without the rule, step 3 puts the empty state of step 2 into the copy, and the watcher loses the good state.
+
+**Why the mode is 0600.** The *file mode* says who can read and write a file. The mode `-rw-------` (0600) lets only the owner of the file read and write it. The state file holds times and error texts. Part 3 hid the secrets in the error texts. The times show when the owner fixed a key, and when the computer slept. So the state file does not get the mode 0644, which lets each user of the computer read it.
+
+A new file gets the mode that the program asks for, less the rights in the *umask*. The umask is a setting of each process that removes rights from a new file. This table shows the modes of new files in a test run:
+
+| umask | `Path.write_text` | `tempfile.mkstemp` | `save` |
+|---|---|---|---|
+| 022 (the usual value) | `-rw-r--r--` | `-rw-------` | `-rw-------` |
+| 000 | `-rw-rw-rw-` | `-rw-------` | `-rw-------` |
+| 777 | `----------` | `----------` | `-rw-------` |
+
+`save` sets the mode 0600 after the write. So the mode of the state file does not depend on the umask.
+
+If the folder of the state file is missing, `save` makes it with the mode 0700 (`drwx------`). The umask can also remove rights of the owner, so `save` then sets the mode 0700 again. So the umask does not change the mode of this folder either. Then only the owner can see the names in the folder or put a file into it. The mode 0700 applies only to the last folder.
+
+A new parent gets the mode that `mkdir -p` gives: 0777 less the umask, plus the rights of the owner to write and to search. The *right to search* a folder lets a process reach the names in the folder. Without the right to write or to search, no file or folder can go into the folder. This table shows the modes of new folders in a test run:
+
+| umask | `var` (a new parent) | `var/watch` |
+|---|---|---|
+| 022 (the usual value) | `drwxr-xr-x` | `drwx------` |
+| 000 | `drwxrwxrwx` | `drwx------` |
+| 177 | `drwx------` | `drwx------` |
+| 777 | `d-wx------` | `drwx------` |
+
+In a test run without the two rights, the umask 177 gave `var` the mode `drw-------`, and each save gave False.
+
 ## A choice that we made
 
 **How a process shows that it still works:**
@@ -308,6 +409,14 @@ After `SIGCONT`, the bot runs again. It marks the file again at the next answer 
 | Request middleware | A function that each request of the bot to Telegram passes through |
 | Fact | A `key=value` line of the liveness file, such as `chats_ready=1/2` |
 | Bytecode | The compiled form of a Python module, a `.pyc` file. Python makes it before it runs a module |
+| State file | The JSON file in which the watcher keeps its alerts, its messages that wait, and some times |
+| Atomic write | A write that a reader sees completely or not at all: a temporary file, then a rename |
+| fsync | A request to the operating system to put the bytes of a file on the disk |
+| File mode | The rights to read and write a file. `-rw-------` (0600) is for the owner only |
+| umask | A setting of a process that removes rights from each new file that the process makes |
+| Right to search | The right of a folder that lets a process reach the names in the folder. In a mode, it is the `x` of a folder |
+| Lone surrogate | A code that is half of a pair in UTF-16. UTF-8 cannot hold it |
+| Strict model | A model that refuses a value of a wrong type, such as the text "2" for a whole number |
 
 ## To read more
 
