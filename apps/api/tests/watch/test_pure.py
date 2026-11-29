@@ -7,6 +7,7 @@ import builtins
 import dataclasses
 import importlib
 import pkgutil
+import re
 import subprocess
 import sys
 from collections.abc import Iterable, Iterator
@@ -47,6 +48,11 @@ CLOCK_ATTRIBUTES = {name.rsplit(".", 1)[1] for name in CLOCKS}
 # they get no zone, or the zone None: fromtimestamp(at) and astimezone(). The core gets the zone
 # as an argument. The number is the place of the zone among the arguments.
 ZONE_ARGUMENTS = {"fromtimestamp": 1, "astimezone": 0}
+# These codes of strftime write a text in the language of the locale, such as "ti" for Tuesday
+# in fi_FI.UTF-8: the names (%a %A %b %B %h), AM and PM (%p %P %r), and the forms of the
+# locale (%c %x %X), also with a flag or with E or O. "%%" is a "%", not a code. The core
+# writes the names itself.
+LOCALE_CODES = re.compile(r"%[-_0^#]*[EO]?[aAbBchpPrxX]")
 # The methods of Path that read or write the disk.
 PATH_IO = {
     "open",
@@ -313,6 +319,18 @@ def _zones(source: str) -> list[str]:
     return [_where(node) for node in ast.walk(ast.parse(source)) if _without_zone(node)]
 
 
+def _locale_codes(source: str) -> list[str]:
+    """Each text in ``source`` with a code of strftime that depends on the locale, also in the
+    format of an f-string, such as ``f"{moment:%a}"``."""
+    return [
+        _where(node)
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and LOCALE_CODES.search(node.value.replace("%%", ""))
+    ]
+
+
 def _is_clock(name: str | None) -> bool:
     """True if ``name`` is a clock, also by a path through a module on the list:
     ``pydantic.types.datetime.now`` is ``datetime.datetime.now``."""
@@ -506,6 +524,14 @@ def test_the_core_reads_no_zone_of_the_computer() -> None:
     assert found == []
 
 
+def test_the_core_writes_no_name_in_the_language_of_the_locale() -> None:
+    # The test of the names in another locale (test_format.py) skips on a computer that has
+    # only English locales, such as the runner of CI. This scan runs on each computer.
+    found = [f"{file.name}:{where}" for file in _files() for where in _locale_codes(_source(file))]
+
+    assert found == []
+
+
 def test_only_the_state_module_does_io() -> None:
     files = [file for file in _files() if file.name not in DOES_IO]
     found = [f"{file.name}:{where}" for file in files for where in _io(_source(file))]
@@ -667,6 +693,37 @@ def test_the_zone_scan_finds_the_zone_of_the_computer(source: str) -> None:
 )
 def test_the_zone_scan_lets_a_zone_that_is_an_argument_pass(source: str) -> None:
     assert _zones(source) == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "f'{moment:%a}'",
+        "f'{moment:%d %b}'",
+        "moment.strftime('%A')",
+        "moment.strftime('%h')",
+        "f'{moment:%I:%M %p}'",
+        "moment.strftime('%c')",
+        "moment.strftime('%-d %B')",
+        "moment.strftime('%Ex')",
+    ],
+)
+def test_the_locale_scan_finds_a_code_of_the_locale(source: str) -> None:
+    assert _locale_codes(source) != []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "f'{moment:%H:%M}'",
+        "moment.strftime('%Y-%m-%d %H:%M:%S')",
+        "moment.strftime('%%a')",
+        "f'{_DAYS[moment.weekday()]} {moment.day}'",
+        "'100% of the budget'",
+    ],
+)
+def test_the_locale_scan_lets_a_text_without_such_a_code_pass(source: str) -> None:
+    assert _locale_codes(source) == []
 
 
 @pytest.mark.parametrize(
