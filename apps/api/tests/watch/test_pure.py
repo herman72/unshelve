@@ -128,6 +128,7 @@ IMPORTS = {
     "dataclasses",
     "datetime",
     "decimal",
+    "enum",
     "math",
     "re",
     "typing",
@@ -165,6 +166,7 @@ PURE = {
     "format.py",
     "results.py",
     "messages.py",
+    "decide.py",
 }
 
 # A separate Python: import each module of the core, then list each module that is loaded.
@@ -186,6 +188,7 @@ GRAPH: dict[str, set[str]] = {
     "results": set(),
     "messages": {"limits", "format"},
     "state": {"limits"},
+    "decide": {"limits", "results", "messages", "state"},
 }
 
 
@@ -354,9 +357,23 @@ def _does_io(node: ast.AST) -> bool:
     return False
 
 
+def _fields(tree: ast.AST) -> set[ast.AST]:
+    """The name of each field that a class declares, such as ``id`` in ``id: int``. A field is a
+    name of the class, not the builtin of the same name: a function still reaches the builtin."""
+    return {
+        statement.target
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef)
+        for statement in node.body
+        if isinstance(statement, ast.AnnAssign)
+    }
+
+
 def _io(source: str) -> list[str]:
     """Each place in ``source`` that does I/O or logs."""
-    return [_where(node) for node in ast.walk(ast.parse(source)) if _does_io(node)]
+    tree = ast.parse(source)
+    fields = _fields(tree)
+    return [_where(node) for node in ast.walk(tree) if node not in fields and _does_io(node)]
 
 
 def _runtime(node: ast.AST, names: dict[str, str]) -> Iterator[ast.AST]:
@@ -752,6 +769,9 @@ def test_the_locale_scan_lets_a_text_without_such_a_code_pass(source: str) -> No
         "def say(text, out=print):\n    out(text)",
         "exec('print(obs)')",
         "vars(obs)",
+        # A field may have the name of a builtin, but its value is still code.
+        "class Outgoing:\n    id: int = id(obj)",
+        "class Outgoing:\n    id: int\n    def key(self):\n        return id(self)",
     ],
 )
 def test_the_io_scan_finds_io(source: str) -> None:
@@ -772,6 +792,8 @@ def test_the_io_scan_finds_io(source: str) -> None:
         "raise ValueError(msg)",
         # A module has its own __name__: it is not the builtin.
         "__name__",
+        # A field of a class, such as the id of a message, is not the builtin id.
+        "@dataclass(frozen=True, slots=True)\nclass Outgoing:\n    id: int\n    text: str",
     ],
 )
 def test_the_io_scan_lets_pure_code_pass(source: str) -> None:
@@ -807,7 +829,7 @@ def test_the_io_scan_lets_pure_code_pass(source: str) -> None:
         "import typing\ntyping.sys.modules['importlib'].import_module('httpx')",
         "from typing import sys\nsys.stderr.write(text)",
         "import urllib.parse\nurllib.parse.warnings.warn(text)",
-        "import re\nre.enum",
+        "import re\nre.functools",
         # It can also hold a function or a class of such a module: pydantic imports warn,
         # import_module, datetime and Path.
         "import pydantic.fields\npydantic.fields.warn(text)",
@@ -856,6 +878,8 @@ def test_the_import_scan_finds_each_module_that_is_not_on_the_list(source: str) 
         "from datetime import datetime\ndatetime.fromtimestamp(at, zone).date()",
         "import math\nmath.floor(seconds + 0.5)",
         "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from zoneinfo import ZoneInfo",
+        # A kind of delivery is a StrEnum, as a phase of an alert is.
+        "from enum import StrEnum\nclass Delivery(StrEnum):\n    SENT = 'sent'",
     ],
 )
 def test_the_import_scan_lets_the_modules_on_the_list_pass(source: str) -> None:
