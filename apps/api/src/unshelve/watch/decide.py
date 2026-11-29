@@ -1,0 +1,270 @@
+"""The state machine of the watcher: when an alert opens and closes, and which message waits for a
+send (docs/learn/55, part 5).
+
+The loop of the watcher calls these functions at each check, in this order:
+
+1. ``prepare`` forgets the alerts of an old audience.
+2. ``advance`` moves each alert one step with the result of its rule. It puts each new message
+   into the outbox, and ``Outcome.send`` holds the outbox in the order of the ids.
+3. The loop tries to send each message of ``Outcome.send``, and ``record`` writes down each try.
+   The loop stops at the first FAILED: the other messages wait for the next check.
+4. ``finish`` writes down the end of the loop body.
+
+An alert opens after ``OPEN_AFTER`` findings in a row, and it closes after ``CLOSE_AFTER`` clears
+in a row. An unknown between them does not break the row, and it changes nothing. A person gets
+one "needs a look" when an alert opens. The person gets one "fine again" when it closes, and only
+if the "needs a look" was delivered. If it was not delivered, the alert closes with no message.
+
+Each function gets the time as an argument, in seconds since 1970 on the clock of
+``time.time()``. No function reads a clock. Each time in a new state is a float.
+"""
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import TYPE_CHECKING
+
+from unshelve.watch.limits import CLOSE_AFTER, OPEN_AFTER
+from unshelve.watch.messages import fine_again, needs_a_look
+from unshelve.watch.results import Clear, Finding, Result
+from unshelve.watch.state import Alert, Kind, Message, Phase, WatchState
+
+if TYPE_CHECKING:
+    from zoneinfo import ZoneInfo
+
+
+class Delivery(StrEnum):
+    SENT = "sent"  # Telegram took the message: a person got it
+    LOGGED = "logged"  # log mode: the message went to the log, not to a person
+    FAILED = "failed"
+
+
+@dataclass(frozen=True, slots=True)
+class Outgoing:
+    """A message that the loop tries to send."""
+
+    id: int
+    kind: Kind
+    key: str | None
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class Outcome:
+    state: WatchState
+    # The outbox in the order of the ids.
+    send: tuple[Outgoing, ...]
+    # One log line for each alert that changed its phase, such as "worker.silent: pending -> open".
+    changes: tuple[str, ...]
+
+
+def restarted(state: WatchState) -> WatchState:
+    """The state after a load: ``last_done_at`` and ``last_check_at`` are None.
+
+    Both times are None, not only ``last_done_at``. The loop calls ``finish`` also after a loop
+    body that passed its bound before the check, and ``finish`` sets ``last_done_at`` again. Then
+    only ``last_check_at`` still shows that no check ran since the start.
+    """
+    return state.model_copy(update={"last_done_at": None, "last_check_at": None})
+
+
+def finish(state: WatchState, *, now: float) -> WatchState:
+    """The loop calls it after the sends: the loop body ended at ``now``."""
+    return state.model_copy(update={"last_done_at": float(now)})
+
+
+def prepare(state: WatchState, *, now: float, audience: str) -> tuple[WatchState, bool]:
+    """Forget the alerts of an old audience. Returns the state and the wake flag.
+
+    The audience is "telegram:<bot id>:<owner id>" or "log". If the state has another audience,
+    ``prepare`` forgets the alerts, the notices, the outbox and ``reminder_at``: the new chat
+    must not get a "fine again" for an alert that it did not see. It keeps the memory, the next
+    id and the four times. A state with no audience forgets nothing.
+    """
+    if state.audience is not None and state.audience != audience:
+        state = state.model_copy(
+            update={"alerts": {}, "notices": {}, "outbox": (), "reminder_at": None}
+        )
+    return state.model_copy(update={"audience": audience}), False
+
+
+def advance(
+    state: WatchState, results: Mapping[str, Result], *, now: float, zone: "ZoneInfo", wake: bool
+) -> Outcome:
+    """Move each alert one step with its result, and set ``last_check_at`` and ``last_normal_at``.
+    Each key of ``results`` is the key of an alert, and a key with no result counts as unknown.
+    The alerts do not use ``zone``: their texts have no local time.
+    """
+    at = float(now)
+    alerts = dict(state.alerts)
+    outbox = list(state.outbox)
+    next_id = state.next_id
+    changes: list[str] = []
+    for key in sorted(set(results) | set(alerts)):
+        before = alerts.get(key)
+        result = results.get(key)
+        if isinstance(result, Finding):
+            after, outbox, next_id = _found(key, before, result, at, outbox, next_id)
+        elif isinstance(result, Clear):
+            after, outbox, next_id = _cleared(key, before, result, at, outbox, next_id)
+        else:  # an unknown, or no result
+            continue
+        if after is None:
+            alerts.pop(key, None)
+        else:
+            alerts[key] = after
+        changes += _change(key, before, after)
+    new = state.model_copy(
+        update={
+            "alerts": alerts,
+            "outbox": tuple(outbox),
+            "next_id": next_id,
+            "last_check_at": at,
+            "last_normal_at": at,
+        }
+    )
+    return Outcome(state=new, send=_send(new), changes=tuple(changes))
+
+
+def record(
+    state: WatchState, message_id: int, delivery: Delivery, *, now: float, zone: "ZoneInfo"
+) -> WatchState:
+    """Write down the delivery of one message that the loop tried at ``now``.
+
+    - An id that is not in the outbox changes nothing: a check can drop a message.
+    - FAILED adds 1 to ``tries``. The message waits for the next check.
+    - SENT or LOGGED removes the message. After a "needs a look" of an alert, ``delivered_at`` is
+      ``now``, if it is not set. After SENT, ``told`` is True too: a person got the message. After
+      a "fine again", the closed alert is deleted, so the next finding starts a new alert.
+
+    The alerts do not use ``zone``.
+    """
+    message = _find(state.outbox, message_id)
+    if message is None:
+        return state
+    if delivery == Delivery.FAILED:
+        outbox = tuple(
+            item.model_copy(update={"tries": item.tries + 1}) if item.id == message_id else item
+            for item in state.outbox
+        )
+        return state.model_copy(update={"outbox": outbox})
+    outbox = tuple(item for item in state.outbox if item.id != message_id)
+    alerts = dict(state.alerts)
+    key = message.key
+    alert = None if key is None else alerts.get(key)
+    if key is not None and alert is not None:
+        if message.kind == Kind.NEEDS_A_LOOK:
+            delivered_at = float(now) if alert.delivered_at is None else alert.delivered_at
+            told = alert.told or delivery == Delivery.SENT
+            alerts[key] = alert.model_copy(update={"delivered_at": delivered_at, "told": told})
+        elif message.kind == Kind.FINE_AGAIN and alert.phase == Phase.CLOSED:
+            del alerts[key]
+    return state.model_copy(update={"outbox": outbox, "alerts": alerts})
+
+
+def _found(
+    key: str, alert: Alert | None, found: Finding, now: float, outbox: list[Message], next_id: int
+) -> tuple[Alert | None, list[Message], int]:
+    """The alert and the outbox after a finding (H)."""
+    if alert is None or alert.phase == Phase.PENDING:
+        seen = (0 if alert is None else alert.seen) + 1
+        if seen < OPEN_AFTER:
+            pending = Alert(
+                phase=Phase.PENDING,
+                seen=seen,
+                problem=found.problem,
+                fix=found.fix,
+                details=found.details,
+                after=found.after,
+            )
+            return pending, outbox, next_id
+        opened = Alert(
+            phase=Phase.OPEN,
+            opened_at=now,
+            problem=found.problem,
+            fix=found.fix,
+            details=found.details,
+            after=found.after,
+        )
+        message = Message(
+            id=next_id, kind=Kind.NEEDS_A_LOOK, key=key, text=_look(opened), created_at=now
+        )
+        return opened, [*outbox, message], next_id + 1
+    if alert.phase == Phase.CLOSED and alert.seen + 1 < OPEN_AFTER:
+        return alert.model_copy(update={"seen": alert.seen + 1}), outbox, next_id
+    # OPEN, CLOSING, or CLOSED at the second finding: the alert is open with the new texts.
+    # opened_at, delivered_at and told stay: the "needs a look" of this alert went out before.
+    opened = alert.model_copy(
+        update={
+            "phase": Phase.OPEN,
+            "seen": 0,
+            "clear": 0,
+            "problem": found.problem,
+            "fix": found.fix,
+            "details": found.details,
+            "after": found.after,
+        }
+    )
+    if alert.phase == Phase.CLOSED:
+        return opened, _without(outbox, key, Kind.FINE_AGAIN), next_id
+    return opened, _rendered(outbox, key, _look(opened)), next_id
+
+
+def _cleared(
+    key: str, alert: Alert | None, clear: Clear, now: float, outbox: list[Message], next_id: int
+) -> tuple[Alert | None, list[Message], int]:
+    """The alert and the outbox after a clear (C)."""
+    if alert is None or alert.phase == Phase.PENDING:
+        return None, outbox, next_id
+    if alert.phase == Phase.CLOSED:
+        return alert.model_copy(update={"seen": 0}), outbox, next_id
+    clears = alert.clear + 1 if alert.phase == Phase.CLOSING else 1
+    if clears < CLOSE_AFTER:
+        return alert.model_copy(update={"phase": Phase.CLOSING, "clear": clears}), outbox, next_id
+    if alert.delivered_at is None:
+        # Nobody got the "needs a look", so nobody gets a "fine again".
+        return None, _without(outbox, key, Kind.NEEDS_A_LOOK), next_id
+    open_for = 0.0 if alert.opened_at is None else now - alert.opened_at
+    text = fine_again(clear.clause, clear.proof, open_for=open_for, after=alert.after)
+    closed = alert.model_copy(update={"phase": Phase.CLOSED, "seen": 0, "clear": 0})
+    message = Message(id=next_id, kind=Kind.FINE_AGAIN, key=key, text=text, created_at=now)
+    return closed, [*outbox, message], next_id + 1
+
+
+def _look(alert: Alert) -> str:
+    return needs_a_look(alert.problem, alert.details, alert.fix)
+
+
+def _send(state: WatchState) -> tuple[Outgoing, ...]:
+    return tuple(
+        Outgoing(id=message.id, kind=message.kind, key=message.key, text=message.text)
+        for message in sorted(state.outbox, key=lambda message: message.id)
+    )
+
+
+def _find(outbox: tuple[Message, ...], message_id: int) -> Message | None:
+    found = [message for message in outbox if message.id == message_id]
+    return found[0] if found else None
+
+
+def _without(outbox: list[Message], key: str, kind: Kind) -> list[Message]:
+    """The outbox without the message of ``key`` and ``kind``."""
+    return [message for message in outbox if not (message.key == key and message.kind == kind)]
+
+
+def _rendered(outbox: list[Message], key: str, text: str) -> list[Message]:
+    """The outbox with the newest text in the "needs a look" of ``key`` that waits, if one waits.
+    The message keeps its id, its time and its tries."""
+    return [
+        message.model_copy(update={"text": text})
+        if message.key == key and message.kind == Kind.NEEDS_A_LOOK
+        else message
+        for message in outbox
+    ]
+
+
+def _change(key: str, before: Alert | None, after: Alert | None) -> list[str]:
+    """The log line of a change of phase, or no line."""
+    old = "none" if before is None else before.phase
+    new = "none" if after is None else after.phase
+    return [] if old == new else [f"{key}: {old} -> {new}"]

@@ -22,3 +22,9 @@ MESSAGE_CHARS: Final = 3500
 # UTC+14 and UTC-12. In UTC+14, a time from 31 Dec 9999 10:00 UTC is in the year 10000, and
 # datetime stops at the year 9999.
 LAST_TIME: Final = 253402214400.0
+
+# The state machine.
+# The findings in a row that open an alert.
+OPEN_AFTER: Final = 2
+# The clears in a row that close an alert.
+CLOSE_AFTER: Final = 2
