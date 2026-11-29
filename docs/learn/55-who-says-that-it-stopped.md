@@ -1,6 +1,6 @@
 # 55. Who says that it stopped
 
-> Pull requests: [#155](https://github.com/herman72/unshelve/pull/155), [#158](https://github.com/herman72/unshelve/pull/158) for part 3, and [#160](https://github.com/herman72/unshelve/pull/160) for part 4 · Issue: [#154](https://github.com/herman72/unshelve/issues/154) · Code: [`alive.py`](../../apps/api/src/unshelve/alive.py), [`queue/worker.py`](../../apps/api/src/unshelve/queue/worker.py), [`bot/runner.py`](../../apps/api/src/unshelve/bot/runner.py), the services `worker` and `bot` in [`deploy/compose.yaml`](../../deploy/compose.yaml), [`deploy/Dockerfile.api`](../../deploy/Dockerfile.api), [`watch/hide.py`](../../apps/api/src/unshelve/watch/hide.py), [`watch/limits.py`](../../apps/api/src/unshelve/watch/limits.py), [`watch/observations.py`](../../apps/api/src/unshelve/watch/observations.py), [`watch/format.py`](../../apps/api/src/unshelve/watch/format.py), [`watch/results.py`](../../apps/api/src/unshelve/watch/results.py), [`watch/messages.py`](../../apps/api/src/unshelve/watch/messages.py), [`watch/state.py`](../../apps/api/src/unshelve/watch/state.py) · Tests: [`test_alive.py`](../../apps/api/tests/test_alive.py), [`queue/test_worker_alive.py`](../../apps/api/tests/queue/test_worker_alive.py), [`bot/test_bot_alive.py`](../../apps/api/tests/bot/test_bot_alive.py), [`deploy/test_alive_compose.py`](../../apps/api/tests/deploy/test_alive_compose.py), [`watch/test_hide.py`](../../apps/api/tests/watch/test_hide.py), [`watch/test_pure.py`](../../apps/api/tests/watch/test_pure.py), [`watch/test_format.py`](../../apps/api/tests/watch/test_format.py), [`watch/test_messages.py`](../../apps/api/tests/watch/test_messages.py), [`watch/test_state.py`](../../apps/api/tests/watch/test_state.py)
+> Pull requests: [#155](https://github.com/herman72/unshelve/pull/155), [#158](https://github.com/herman72/unshelve/pull/158) for part 3, and [#160](https://github.com/herman72/unshelve/pull/160) for part 4 · Issue: [#154](https://github.com/herman72/unshelve/issues/154) · Code: [`alive.py`](../../apps/api/src/unshelve/alive.py), [`queue/worker.py`](../../apps/api/src/unshelve/queue/worker.py), [`bot/runner.py`](../../apps/api/src/unshelve/bot/runner.py), the services `worker` and `bot` in [`deploy/compose.yaml`](../../deploy/compose.yaml), [`deploy/Dockerfile.api`](../../deploy/Dockerfile.api), [`watch/hide.py`](../../apps/api/src/unshelve/watch/hide.py), [`watch/limits.py`](../../apps/api/src/unshelve/watch/limits.py), [`watch/observations.py`](../../apps/api/src/unshelve/watch/observations.py), [`watch/format.py`](../../apps/api/src/unshelve/watch/format.py), [`watch/results.py`](../../apps/api/src/unshelve/watch/results.py), [`watch/messages.py`](../../apps/api/src/unshelve/watch/messages.py), [`watch/state.py`](../../apps/api/src/unshelve/watch/state.py), [`watch/decide.py`](../../apps/api/src/unshelve/watch/decide.py) · Tests: [`test_alive.py`](../../apps/api/tests/test_alive.py), [`queue/test_worker_alive.py`](../../apps/api/tests/queue/test_worker_alive.py), [`bot/test_bot_alive.py`](../../apps/api/tests/bot/test_bot_alive.py), [`deploy/test_alive_compose.py`](../../apps/api/tests/deploy/test_alive_compose.py), [`watch/test_hide.py`](../../apps/api/tests/watch/test_hide.py), [`watch/test_pure.py`](../../apps/api/tests/watch/test_pure.py), [`watch/test_format.py`](../../apps/api/tests/watch/test_format.py), [`watch/test_messages.py`](../../apps/api/tests/watch/test_messages.py), [`watch/test_state.py`](../../apps/api/tests/watch/test_state.py), [`watch/test_decide.py`](../../apps/api/tests/watch/test_decide.py), [`watch/test_trace.py`](../../apps/api/tests/watch/test_trace.py)
 
 ## In one minute
 
@@ -23,6 +23,10 @@ The second thing is a separate watcher that sends a message. It comes in a later
 | A handler of the bot hangs | `bot` is `unhealthy` |
 | The provider of the model refuses its key (the case of 2026-11-23) | nothing: the loop of the worker still turns. Only the watcher can see the failed tries and the items without a card |
 | The computer sleeps or is off | nothing: no check runs. Only a check outside the computer can see it |
+
+At each check, the watcher gives each part of the stack one result. A finding says that the part does not work. A clear says that it works. An unknown says that the watcher cannot see it.
+
+The watcher sends a "needs a look" only after two checks with a finding. It closes an alert only after two checks with a clear. A clear needs positive evidence, such as a new mark. Part 5 explains these rules.
 
 ## 1. A sign of life is a file with a time
 
@@ -333,6 +337,99 @@ A new parent gets the mode that `mkdir -p` gives: 0777 less the umask, plus the 
 
 In a test run without the two rights, the umask 177 gave `var` the mode `drw-------`, and each save gave False.
 
+## 5. Two checks, one message, and fine again
+
+In this example, the Mac sleeps from 23:00 to 07:00. The bot was fine before the sleep. The worker was silent, so its alert was open. At each check, a *rule* gives each part one *result*: a finding, a clear or an unknown. The rules come in part 7, so in this part the results are inputs. The last column comes from a real run of [`decide.py`](../../apps/api/src/unshelve/watch/decide.py) with these inputs:
+
+| Clock | The mark of the bot | `bot.silent` (an input) | `worker.silent` (an input) | What the watcher does |
+|---|---|---|---|---|
+| Mon 22:59:00 | 22:58:50 | clear | finding | a normal check. The alert of `worker.silent` is open. Its "needs a look" went out at 22:58:00 |
+| Tue 07:00:20 | 22:58:50 | unknown | unknown | the gap from the end of the last loop is 28,880 s (8 h 1 min 20 s). So this is a **wake check**. It ignores the results, it sends nothing, and it sets `awake_since` to 07:00:20 |
+| 07:01:20 | 22:58:50 | unknown | unknown | a normal check. The mark is 8 h old by the clock, but the computer woke only 60 s ago. Nothing changes |
+| 07:01:45 | a new mark | | | |
+| 07:02:20 | 35 s old | clear | unknown | nothing changes, and nothing is sent |
+| 07:03:20 | new | clear | unknown | nothing changes |
+| 07:04:20 | new | clear | finding | the alert of `worker.silent` stays open. It never got a false "fine again" |
+
+The bot had no alert, so its clear changes nothing. The worker had an open alert. The unknowns after the wake do not close it. The finding at 07:04:20 keeps it open.
+
+A rule makes the result from the facts of the check, for example from the age of the mark of the bot. A result is one of three kinds:
+
+- A *finding* says that the part does not work.
+- A *clear* says that the part works. A rule gives a clear only on *positive evidence*. Positive evidence is a fact that shows that the part works again, such as a new mark. The end of a symptom is not such a fact.
+- An *unknown* says that the rule cannot see the part, for example while the database is down.
+
+From the results, `decide.py` decides which message a person gets.
+
+**Debounce.** An alert opens after two findings in a row (`OPEN_AFTER = 2`). It closes after two clears in a row (`CLOSE_AFTER = 2`). An unknown between them changes nothing: it does not break the row. So one bad check cannot send a message.
+
+An alert that opens and closes again and again is *flapping*. *Debounce* is the rule of two checks in a row. It stops most flapping. The cost is time: with a check every 60 s, a message comes about 60 s later.
+
+An alert has four *phases*. This diagram shows each step between them:
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending: finding
+    pending --> [*]: clear
+    pending --> open: 2nd finding / "needs a look" waits
+    open --> closing: clear
+    closing --> open: finding
+    closing --> closed: 2nd clear, "needs a look" delivered / "fine again" waits
+    closing --> [*]: 2nd clear, not delivered / drop "needs a look"
+    closed --> open: 2 findings before "fine again" is delivered
+    closed --> [*]: "fine again" delivered
+```
+
+A finding on an open alert gives the alert the newest texts. If its "needs a look" still waits, the message gets the newest texts too. In a test, the alert of the worker opened at 09:05. The first send of its "needs a look" failed. At 09:06, the finding said "for 6 min". The message that waits got this text in place of "for 5 min".
+
+**A wake check.** A *wake check* is the first check that runs after a start, a check after a sleep of the computer, or a check after the clock went back. The rows of findings and clears from before a sleep are old. So a wake check resets them:
+
+- A pending alert is deleted.
+- A closing alert is open again, with no clear.
+- A closed alert counts its findings from 0 again.
+
+A wake check ignores the results. It sends nothing, also no message that waits. So a finding at a wake check does not count. In a test run, findings at 07:00:20 (a wake check), 07:01:20 and 07:02:20 gave a "needs a look" at 07:02:20, at the third check.
+
+**Grace.** After a wake, the rules of part 7 count the age of a mark from the wake, not from the mark. This is the *grace*. At each wake check, `prepare` sets `memory.awake_since` to the time of the check. The rules read this time.
+
+Grace can make a finding later. It can never make a clear: a clear needs a new mark by the real clock. So in the example, the bot is unknown at 07:01:20, and clear only at 07:02:20.
+
+**The gap from the end of a loop.** The function `is_wake` measures the gap from the end of the last loop body (`last_done_at`). It does not measure the gap from the start of the last check. A loop body can take long: one send waits up to 60 s for Telegram.
+
+In a test run, each loop body took 130 s. The next check came 60 s after the end of the body. The gap from the end was 60 s, so no check was a wake check. The alert opened at the second finding. From the start of the last check, the gap was 190 s. With a gap of more than 180 s, each check would be a wake check, so no alert could open.
+
+`is_wake` gives True in four cases:
+
+1. `last_done_at` or `last_check_at` is None. No check ran since the start: the function `restarted` sets both to None after a load.
+2. The gap from the end of the last loop body is more than 180 s (`WAKE_AFTER`).
+3. More than 180 s passed from the last check to the end of the last loop body. Usually the computer slept during the body. Loop bodies with no check can also make this time longer than 180 s, for example a full loop body and then a body with no check. Such a wake check is false, and an alert comes about 3 min later.
+4. The clock went back: `now` is before the last check, or before the end of the last loop body. Or the end of the last loop body is before the last check. A loop body ends after its own check, so this order shows a clock that went back before a loop body with no check.
+
+Why does `restarted` set two times to None, not only `last_done_at`? The loop of part 8 gives each loop body a time limit of 60 s. If a body passes the limit before its check, no check runs. But the loop still calls `finish`, and `finish` sets `last_done_at` again. `last_check_at` stays None until a check runs, so the next check is still a wake check. A review found this case: with only `last_done_at`, a closing alert closed with one clear from before the restart and one clear after it.
+
+**The clock.** The watcher uses `time.time()`, the clock of the file times, as part 1 does. The loop of asyncio uses a *monotonic clock*, a clock that never goes back. On Linux, the monotonic clock does not count the time of a suspend. So a sleep can stay unseen in the Linux computer that Docker Desktop runs on the Mac. `decide.py` reads no clock at all: each function gets the time as the argument `now`.
+
+**The outbox.** Each message waits in the *outbox* until a send works. The outbox is a list in the state file of part 4. A comparison from daily life: a tray of letters on a desk. A letter stays in the tray until the post takes it.
+
+1. `advance` puts each new message into the outbox. `Outcome.send` lists the outbox in the order of the ids.
+2. The loop tries to send each message. `record` writes down each try.
+3. If a send fails (FAILED), `record` adds 1 to `tries`. The message waits. The loop stops, so the messages after it wait for the next check.
+4. If a send works (SENT or LOGGED), `record` removes the message from the outbox.
+
+Telegram can be down for a long time, so a message can wait for a long time.
+
+The loop of the watcher (part 8) saves the state before the sends and after them. The process can stop after a send and before the second save. Then the file still holds the message. After a start, the first check is a wake check, which sends nothing. The first normal check sends the message again. So the delivery is *at least once*: a person can get a message two times.
+
+**Told and logged.** "Delivered" means sent to Telegram (SENT) or written to the log (LOGGED). "Told" means that a person got the message. In log mode, the watcher writes each message to its log, so nobody is told. After a delivered "needs a look", `delivered_at` is set. After SENT, `told` is True too.
+
+A "fine again" goes out only after a delivered "needs a look". In log mode, it goes to the log too.
+
+In a test run, the first send of a "needs a look" failed at 09:05. A clear came at 09:21. The second send failed at 09:21 too. A second clear came at 09:22. The watcher deleted the alert and its "needs a look". No "fine again" went out.
+
+**A new audience.** The *audience* says who gets the messages: `telegram:<bot id>:<owner id>` or `log`. If the audience changes, `prepare` forgets the alerts, the notices, the outbox and the time of the last reminder. So a new bot never sends a "fine again" for an alert that it did not tell. A new owner of the same bot is a new audience too.
+
+In a test run, the alert of `worker.silent` was open and told through the bot 111111111. Then the watcher started again with the bot 222222222. The first check after the start was a wake check. The worker was still silent, so the new bot got a new "needs a look" at the second normal check. Its id was 7, the next id of the state: an id is never used again.
+
 ## A choice that we made
 
 **How a process shows that it still works:**
@@ -345,6 +442,16 @@ In a test run without the two rights, the umask 177 gave `var` the mode `drw----
 | How the watcher reads it | the shared volume `alive` | the network | the database |
 
 A file needs no new server and no new connection. The API already has an endpoint, `/api/v1/readyz`, because a web server is its job.
+
+**When an alert opens and closes:** Prometheus is a well-known system that monitors services. It *evaluates* each alerting rule again and again, at a fixed interval. Its option `for` is a duration. It has the same aim as our debounce:
+
+| | Two checks in a row (ours) | The option `for` of Prometheus |
+|---|---|---|
+| When an alert opens | at the second finding in a row | when the condition is true at each evaluation for the duration of `for`, for example `for: 2m` |
+| When it closes | at the second clear in a row | at the first evaluation without the condition, or later with the option `keep_firing_for` |
+| When a rule cannot see the part | an unknown changes nothing | the rule gives no result, and an open alert closes |
+
+The watcher checks every 60 s, so two checks are also a time of about 60 s. A count of checks is easy to test: a test gives a list of results. It needs no clock. An unknown must not close an alert. A rule that cannot see a part has no positive evidence that the part works again.
 
 ## What a senior engineer checks here
 
@@ -361,13 +468,37 @@ A file needs no new server and no new connection. The API already has an endpoin
   Each mistake made a named test fail. The first run missed one mistake: the rule of one write in 10 seconds. The cause was `pytest.approx`: its relative limit is 1795 s at this size of time. The tests now compare the times of files with an absolute limit of 10 ms.
 - **Does a test use the real clock?** Yes. Most tests of the check give a fake clock. So one more test starts the command of the healthcheck on a file that is 181 seconds old, with the real clock of the command. This test matters: `time.monotonic` counts from the start of the computer, not from 1970. With it as the clock, each age would be 0, and each file that exists would pass.
 - **Is a folder of the socket also the socket?** Yes. A mount of `/var/run` or `/` gives the socket too. So the test of the socket also refuses a folder of the computer that holds it.
+- **Can the tests of the state machine fail?** Yes. We planted 73 mistakes in `decide.py` and `limits.py`, one at a time. Eleven come from the plan of the work. The others change each branch and each constant. Three examples:
+  - the gap counts from the start of the last check: 5 tests fail;
+  - a wake check sends the messages that wait: 7 tests fail;
+  - an unknown sets the counters of an alert to 0: 7 tests fail.
+
+  The first run found 70 of the first 72 mistakes. It missed a clock that goes back 30 s after a loop body of 130 s. It also missed a wake check that keeps a whole number as a time, such as `1795504400` in place of `1795504400.0`. Two new tests now find these two mistakes. The last run, at the head, found 72 of the 73 mistakes. The 73rd removes `now < checked` from `is_wake`, and it changes no result now. If `now` is before the last check, then `now` is before the end of the last loop body, or that end is before the last check. Case 4 has both of these comparisons.
+
+  A review planted 8 more mistakes, one at a time. The tests missed each of them. Four of them were gaps. In one gap, a new owner of the same bot kept the old alerts. In another gap, the clears counted to `OPEN_AFTER`, not to `CLOSE_AFTER`. Both limits are 2, so only a test that sets one limit to 3 can find this gap.
+
+  New tests find the four gaps now. The other four mistakes give the same output for each state that the watcher makes. Such a mistake is an *equivalent mutant*: it does not change what the code does. An example: `advance` walks the keys of the results and of the alerts. A key with no result changes nothing. So a walk that skips the keys of the alerts gives the same output.
+
+  A second review found two more gaps. In the first gap, no test found a planted mistake: a wake check after the clock went back kept the later start of the grace. With this mistake, the grace of a wake check at 08:21:00 ended at 09:13:40, 52 min 40 s after the check, not 180 s after it. In the second gap, no test checked `finish` alone right after a restart. New tests find both gaps now.
+- **Is the state machine pure?** `test_pure.py` checks that `decide.py` imports no module that does I/O. It also checks that `decide.py` calls no clock. The trace test also makes each clock of the module `time` raise. A planted `now = time.monotonic()` in `is_wake` made 25 tests fail, also two tests of `test_pure.py`. A planted call of `time.monotonic()` that changes no result made 3 tests fail: the two tests of `test_pure.py` and the trace test.
+- **One trace test for all invariants.** An *invariant* is a rule that each step of each trace must keep. One property test makes 500 traces of 1 to 40 steps. The traces have sleeps, slow loop bodies, loop bodies with no check, restarts, failed sends and new audiences. At each step, the test checks 12 invariants against a small *reference model*: a simple copy of the rules in the test. A copy cannot find a design error that it shares with the code. So a second model reads the events of the trace, not the times of the state: a start, a restart, a sleep, a clock that went back and a slow loop body. Each of these events needs a wake check. With the second model alone, the trace test finds the planted `restarted` of the next item. The test takes about 8 s, and the whole file `test_trace.py` takes about 10 s. Alone, the test finds 28 of the 73 planted mistakes.
+- **Does a slow loop body make a wake check?** No. The gap counts from the end of the loop body. The planted gap from the start of the last check made the test with a body of 130 s fail. It also made the trace test fail.
+- **Can a loop body with no check hide the wake check after a start?** No. In a test, the watcher starts again, and its first loop body passes the time limit before its check. The next check is still a wake check, and the closing alert needs two new clears. The trace test makes such loop bodies too, also as the first step and right after a restart. A second test checks that the traces have them. A planted `restarted` that keeps `last_check_at` made 3 tests fail.
+
+  A review found a case with the clock. In a test run, the clock went back 150 s, and then the next loop body passed its time limit. The next check was not a wake check, and a closing alert closed with one clear from before the step back and one clear after it. Now case 4 of `is_wake` also finds this case: the end of the last loop body is before the last check.
+
+  One limit stays. A loop body with no check ends 60 s after its start, so a smaller step back still hides the wake check. A check at 09:04:00 has a loop body that ends at 09:04:00.4. Then the clock goes back 100 s, and the next loop body passes its time limit at 09:04:20.4. The next check at 09:05:20.4 is not a wake check. Without the body with no check, the same step back gives a wake check. So case 4 finds a step back of more than 120 s plus the time of the last loop body, and a smaller step back of more than 60 s stays hidden. A fix needs the start of each loop body. The watcher of part 8 can give it to `finish` if a test shows the need.
 - **What is not done:**
   - no message to a person yet: the watcher comes later;
   - no restart of an unhealthy container;
   - a crash writes no `stopped`, so for up to 180 seconds, the check of a new container can pass on the file of the old process;
   - one name is one process: two workers in one stack would share the file `worker`.
 
-## Exercise (10 minutes)
+## Exercise (20 minutes)
+
+The exercise has two tasks. Each task takes about 10 minutes.
+
+### Task 1. Freeze the bot
 
 Freeze the bot of the stack, and look at what Docker does. Telegram keeps the updates for 24 hours, so no post is lost. Run the commands in the root of the clone.
 
@@ -395,6 +526,39 @@ After `SIGCONT`, the bot runs again. It marks the file again at the next answer 
 
 </details>
 
+### Task 2. Remove the reset of a closing alert
+
+A wake check moves a closing alert back to open (part 5). Remove this step. Then look at which test finds the change.
+
+1. Open `apps/api/src/unshelve/watch/decide.py`. `advance()` calls the function `_wake()` at each wake check.
+2. In `_wake()`, find the line `elif before.phase == Phase.CLOSING:`. This line and the line under it move a closing alert back to open. Remove the two lines.
+3. In `apps/api`, run `uv run pytest tests/watch/test_decide.py -k wake -vv`. The option `-vv` shows the full difference of each failed test.
+4. Undo the change with `git restore src/unshelve/watch/decide.py`.
+
+Which test fails? At what time does the early "fine again" go out?
+
+<details>
+<summary>The answer</summary>
+
+Four tests fail. The last line of the run is `4 failed, 35 passed, 76 deselected in 0.42s`. The time can change from run to run. The four tests are:
+
+- `test_a_wake_check_moves_a_closing_alert_back_to_open`: the timeline of the alert is wrong.
+- `test_a_wake_check_resets_each_phase_and_ignores_each_result[closing]`: the closing alert stays closing.
+- `test_a_wake_check_logs_each_change_of_phase`: the log line `b.closing: closing -> open` is missing.
+- `test_a_wake_check_comes_after_a_restart_also_when_the_first_body_passes_its_bound`: after a restart, the timeline of the alert is wrong in the same way.
+
+In the first test, the alert is closing with clear 1 after the check at 22:58:00. Each check after the sleep gives a clear. With `-vv`, the test shows the two timelines:
+
+| Clock | With the two lines | Without the two lines |
+|---|---|---|
+| 07:00:20, the wake check | open, clear 0 | closing, clear 1 |
+| 07:01:20 | closing, clear 1 | closed: "fine again" goes out |
+| 07:02:20 | closed: "fine again" goes out | no alert: the "fine again" was delivered |
+
+Without the two lines, the wake check keeps clear 1. So the clear at 07:01:20 is the second clear. "Fine again" goes out at 07:01:20, one check after the wake. A clear from before the sleep and one clear after it close the alert. With the two lines, the watcher needs two clears after the wake. Then "fine again" goes out at 07:02:20.
+
+</details>
+
 ## Words used in this note
 
 | Word | Meaning |
@@ -417,11 +581,28 @@ After `SIGCONT`, the bot runs again. It marks the file again at the next answer 
 | Right to search | The right of a folder that lets a process reach the names in the folder. In a mode, it is the `x` of a folder |
 | Lone surrogate | A code that is half of a pair in UTF-16. UTF-8 cannot hold it |
 | Strict model | A model that refuses a value of a wrong type, such as the text "2" for a whole number |
+| Rule | A function that looks at the facts of one check, and gives one result for one part |
+| Finding | A result that says that a part does not work |
+| Clear | A result that says that a part works. A rule gives it only on positive evidence |
+| Unknown | A result that says that the rule cannot see the part. It changes no alert |
+| Positive evidence | A fact that shows that a part works again, such as a new mark. The end of a symptom is not positive evidence |
+| Debounce | The rule of two checks in a row: two findings open an alert, and two clears close it |
+| Flapping | An alert that opens and closes again and again |
+| Phase | The step of an alert: pending, open, closing or closed |
+| Wake check | The first check that runs after a start, a check after a sleep, or a check after the clock went back. It resets the rows and sends nothing |
+| Grace | After a wake, a rule counts the age of a mark from the wake, not from the mark |
+| Monotonic clock | A clock that never goes back. On Linux, it does not count the time of a suspend |
+| Outbox | The list of messages that wait for a send, in the state file |
+| At least once | A message can go out two times: after a stop between the send and the save, the first normal check sends it again |
+| Told | A person got the "needs a look": it was sent, not only written to the log |
+| Audience | Who gets the messages: one bot and one owner, or the log |
+| Invariant | A rule that each step of each trace must keep |
+| Equivalent mutant | A planted mistake that does not change what the code does. No test can find it |
 
 ## To read more
 
 - [HEALTHCHECK](https://docs.docker.com/reference/dockerfile/#healthcheck), Dockerfile reference. Read the options and the exit codes: 0 is healthy, 1 is unhealthy, 2 is reserved.
 - [Start containers automatically](https://docs.docker.com/engine/containers/start-containers-automatically/), Docker documentation. Read the table of restart policies: each policy acts when a container exits, not when it is unhealthy.
-- [Client session middlewares](https://docs.aiogram.dev/en/latest/api/session/middleware.html), aiogram documentation. Read the example with a class: `MarkAlive` has the same shape.
+- [Alerting rules](https://prometheus.io/docs/prometheus/latest/configuration/alerting_rules/), Prometheus documentation. Read about `for` and `keep_firing_for`: they are the debounce of Prometheus, as a duration.
 
 Previous: [53. Fewer minutes of CI](53-fewer-minutes-of-ci.md) · Back to the [list of notes](README.md)
