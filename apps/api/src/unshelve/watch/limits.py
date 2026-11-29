@@ -24,6 +24,12 @@ MESSAGE_CHARS: Final = 3500
 LAST_TIME: Final = 253402214400.0
 
 # The state machine.
+# The loop waits this long after the end of one loop body, and then it checks again (the loop
+# comes with the watcher service).
+CHECK_EVERY: Final = 60.0
+# A longer gap from the end of the last loop body makes a wake check, and so does a longer time
+# from the last check to the end of the last loop body.
+WAKE_AFTER: Final = 180.0
 # The findings in a row that open an alert.
 OPEN_AFTER: Final = 2
 # The clears in a row that close an alert.

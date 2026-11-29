@@ -3,7 +3,7 @@ send (docs/learn/55, part 5).
 
 The loop of the watcher calls these functions at each check, in this order:
 
-1. ``prepare`` forgets the alerts of an old audience.
+1. ``prepare`` forgets the alerts of an old audience, and finds a wake check.
 2. ``advance`` moves each alert one step with the result of its rule. It puts each new message
    into the outbox, and ``Outcome.send`` holds the outbox in the order of the ids.
 3. The loop tries to send each message of ``Outcome.send``, and ``record`` writes down each try.
@@ -15,6 +15,10 @@ in a row. An unknown between them does not break the row, and it changes nothing
 one "needs a look" when an alert opens. The person gets one "fine again" when it closes, and only
 if the "needs a look" was delivered. If it was not delivered, the alert closes with no message.
 
+A wake check is the first check that runs after a start, a check after a sleep of the computer,
+and a check after the clock went back. A wake check ignores the results and sends nothing. It
+resets the rows of findings and clears, so the next normal checks must find the facts again.
+
 Each function gets the time as an argument, in seconds since 1970 on the clock of
 ``time.time()``. No function reads a clock. Each time in a new state is a float.
 """
@@ -24,7 +28,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
-from unshelve.watch.limits import CLOSE_AFTER, OPEN_AFTER
+from unshelve.watch.limits import CLOSE_AFTER, OPEN_AFTER, WAKE_AFTER
 from unshelve.watch.messages import fine_again, needs_a_look
 from unshelve.watch.results import Clear, Finding, Result
 from unshelve.watch.state import Alert, Kind, Message, Phase, WatchState
@@ -52,14 +56,47 @@ class Outgoing:
 @dataclass(frozen=True, slots=True)
 class Outcome:
     state: WatchState
-    # The outbox in the order of the ids.
+    # The outbox in the order of the ids. It is empty after a wake check.
     send: tuple[Outgoing, ...]
     # One log line for each alert that changed its phase, such as "worker.silent: pending -> open".
     changes: tuple[str, ...]
 
 
+def is_wake(state: WatchState, now: float) -> bool:
+    """True when the check at ``now`` is a wake check:
+
+    - ``last_done_at`` or ``last_check_at`` is None: no check ran since the start. ``restarted``
+      sets both to None, and a loop body that passed its bound before the check sets only
+      ``last_done_at``;
+    - the gap from the end of the last loop body is longer than ``WAKE_AFTER``;
+    - the time from the last check to the end of the last loop body is longer than
+      ``WAKE_AFTER``. Usually the computer slept during the body. Loop bodies with no check can
+      also make this time longer than 180 s, for example a full loop body and then a body with
+      no check. Such a wake check is false, and an alert comes about 3 min later (the spec of
+      m6-7c, section 10);
+    - the clock went back: ``now`` is before the last check or before the end of the last loop
+      body, or the end of the last loop body is before the last check. A loop body ends after
+      its own check, so this order shows a clock that went back before a loop body with no
+      check.
+
+    The gap counts from the end of the last loop body, not from the last check. So a slow loop
+    body, such as a send that waits 60 s for Telegram, does not make a wake check.
+    """
+    done, checked = state.last_done_at, state.last_check_at
+    if done is None or checked is None:
+        return True
+    return (
+        now - done > WAKE_AFTER
+        or done - checked > WAKE_AFTER
+        or now < done
+        or now < checked
+        or done < checked
+    )
+
+
 def restarted(state: WatchState) -> WatchState:
-    """The state after a load: ``last_done_at`` and ``last_check_at`` are None.
+    """The state after a load: ``last_done_at`` and ``last_check_at`` are None, so the first check
+    that runs is a wake check.
 
     Both times are None, not only ``last_done_at``. The loop calls ``finish`` also after a loop
     body that passed its bound before the check, and ``finish`` sets ``last_done_at`` again. Then
@@ -74,28 +111,45 @@ def finish(state: WatchState, *, now: float) -> WatchState:
 
 
 def prepare(state: WatchState, *, now: float, audience: str) -> tuple[WatchState, bool]:
-    """Forget the alerts of an old audience. Returns the state and the wake flag.
+    """Forget the alerts of an old audience, and start a wake. Returns the state and the wake flag.
 
     The audience is "telegram:<bot id>:<owner id>" or "log". If the state has another audience,
     ``prepare`` forgets the alerts, the notices, the outbox and ``reminder_at``: the new chat
     must not get a "fine again" for an alert that it did not see. It keeps the memory, the next
     id and the four times. A state with no audience forgets nothing.
+
+    At a wake check, ``memory.awake_since`` becomes ``now``: the rules count the age of a sign of
+    life from it. ``woke_at`` becomes ``now`` only at the first wake check after a normal check.
     """
     if state.audience is not None and state.audience != audience:
         state = state.model_copy(
             update={"alerts": {}, "notices": {}, "outbox": (), "reminder_at": None}
         )
-    return state.model_copy(update={"audience": audience}), False
+    state = state.model_copy(update={"audience": audience})
+    wake = is_wake(state, now)
+    if wake:
+        at = float(now)
+        normal, woke = state.last_normal_at, state.woke_at
+        first = woke is None or (normal is not None and normal >= woke)
+        memory = state.memory.model_copy(update={"awake_since": at})
+        state = state.model_copy(update={"memory": memory, "woke_at": at if first else woke})
+    return state, wake
 
 
 def advance(
     state: WatchState, results: Mapping[str, Result], *, now: float, zone: "ZoneInfo", wake: bool
 ) -> Outcome:
-    """Move each alert one step with its result, and set ``last_check_at`` and ``last_normal_at``.
-    Each key of ``results`` is the key of an alert, and a key with no result counts as unknown.
-    The alerts do not use ``zone``: their texts have no local time.
+    """Move each alert one step with its result, and set ``last_check_at``. At a normal check, also
+    set ``last_normal_at``. Each key of ``results`` is the key of an alert, and a key with no
+    result counts as unknown. The alerts do not use ``zone``: their texts have no local time.
+
+    At a wake check, ``advance`` ignores the results. A pending alert is deleted, a closing alert
+    is open again with clear 0, a closed alert gets seen 0, and each notice gets seen 0. Nothing
+    goes into the outbox, and ``send`` is empty: no message goes out, also no message that waits.
     """
     at = float(now)
+    if wake:
+        return _wake(state, at)
     alerts = dict(state.alerts)
     outbox = list(state.outbox)
     next_id = state.next_id
@@ -229,6 +283,27 @@ def _cleared(
     closed = alert.model_copy(update={"phase": Phase.CLOSED, "seen": 0, "clear": 0})
     message = Message(id=next_id, kind=Kind.FINE_AGAIN, key=key, text=text, created_at=now)
     return closed, [*outbox, message], next_id + 1
+
+
+def _wake(state: WatchState, now: float) -> Outcome:
+    """The outcome of a wake check: it resets the rows, and it sends nothing."""
+    alerts: dict[str, Alert] = {}
+    changes: list[str] = []
+    for key in sorted(state.alerts):
+        before = state.alerts[key]
+        after: Alert | None = before
+        if before.phase == Phase.PENDING:
+            after = None
+        elif before.phase == Phase.CLOSING:
+            after = before.model_copy(update={"phase": Phase.OPEN, "clear": 0})
+        elif before.phase == Phase.CLOSED:
+            after = before.model_copy(update={"seen": 0})
+        if after is not None:
+            alerts[key] = after
+        changes += _change(key, before, after)
+    notices = {key: notice.model_copy(update={"seen": 0}) for key, notice in state.notices.items()}
+    new = state.model_copy(update={"alerts": alerts, "notices": notices, "last_check_at": now})
+    return Outcome(state=new, send=(), changes=tuple(changes))
 
 
 def _look(alert: Alert) -> str:
