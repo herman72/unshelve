@@ -1,18 +1,42 @@
-"""The state machine of an alert: two findings open it, two clears close it, and an unknown changes
-nothing (docs/learn/55, part 5).
+"""The state machine of an alert: two findings open it, two clears close it, an unknown changes
+nothing, and a wake check resets the rows and sends nothing (docs/learn/55, part 5).
 
 The times are in Europe/Helsinki. Most examples follow T6 of the spec: the worker hangs after its
 last mark at 09:00:00 on Tue 24 Nov 2026, and a restart at 09:20 makes it mark again.
 """
 
+from datetime import datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
 
-from unshelve.watch.decide import Delivery, Outcome, Outgoing, advance, prepare, record
-from unshelve.watch.limits import CLOSE_AFTER, OPEN_AFTER
+from unshelve.watch.decide import (
+    Delivery,
+    Outcome,
+    Outgoing,
+    advance,
+    finish,
+    is_wake,
+    prepare,
+    record,
+    restarted,
+)
+from unshelve.watch.limits import CHECK_EVERY, CLOSE_AFTER, OPEN_AFTER, WAKE_AFTER
 from unshelve.watch.results import Clear, Finding, Result, Unknown
-from unshelve.watch.state import Alert, Kind, Memory, Message, Notice, Phase, WatchState
+from unshelve.watch.state import (
+    Alert,
+    Kind,
+    Memory,
+    Message,
+    Notice,
+    Phase,
+    WatchState,
+    dumps,
+    load,
+    loads,
+    save,
+)
 
 HELSINKI = ZoneInfo("Europe/Helsinki")
 AUDIENCE = "telegram:111111111:42"
@@ -891,3 +915,543 @@ def test_after_a_new_audience_a_silent_worker_gets_a_new_needs_a_look_at_the_sec
     assert first.send == ()
     assert _sent(second) == [(7, Kind.NEEDS_A_LOOK, KEY)]
     assert second.state.audience == NEW_BOT
+
+
+# --- The wake check (D2, D12, D13) --------------------------------------------------------
+
+# Mon 23 Nov 2026 and Tue 24 Nov 2026 in Europe/Helsinki (UTC+2).
+T2230 = 1795465800.0
+T2258 = 1795467480.0
+T0700 = 1795496420.0  # 07:00:20, the first check after the sleep
+T0701 = 1795496480.0  # 07:01:20
+T0702 = 1795496540.0  # 07:02:20
+T0703 = 1795496600.0  # 07:03:20
+BOT = "bot.silent"
+BOT_PROBLEM = "the bot has not reached Telegram for 4 min"
+BOT_DETAILS = ("New posts wait at Telegram for up to 24 h.",)
+BOT_FIX = (
+    "run docker compose restart bot; if that does not help, check the network and "
+    "UNSHELVE_TELEGRAM_BOT_TOKEN in .env"
+)
+BOT_FOUND = Finding(key=BOT, problem=BOT_PROBLEM, fix=BOT_FIX, details=BOT_DETAILS)
+BOT_CLEAR = Clear(key=BOT, clause="the bot reaches Telegram again", proof="a mark at 07:01")
+
+
+def _clock(at: float) -> str:
+    return datetime.fromtimestamp(at, HELSINKI).strftime("%H:%M:%S")
+
+
+def _check(
+    state: WatchState,
+    now: float,
+    results: dict[str, Result],
+    *,
+    body: float = 0.4,
+    delivery: Delivery = Delivery.SENT,
+    audience: str = AUDIENCE,
+) -> tuple[WatchState, bool, Outcome]:
+    """One check of the loop: prepare, advance, a try of each message until the first FAILED,
+    then finish after a loop body of ``body`` seconds."""
+    state, wake = prepare(state, now=now, audience=audience)
+    outcome = advance(state, results, now=now, zone=HELSINKI, wake=wake)
+    state = outcome.state
+    for message in outcome.send:
+        state = record(state, message.id, delivery, now=now + body / 2, zone=HELSINKI)
+        if delivery is Delivery.FAILED:
+            break
+    return finish(state, now=now + body), wake, outcome
+
+
+def _night(alert: Alert, outbox: tuple[Message, ...] = ()) -> WatchState:
+    """The state after the last normal check at 22:58:00, before the computer sleeps."""
+    return _state({BOT: alert}, outbox, at=T2258)
+
+
+def test_a_wake_check_starts_after_a_gap_of_more_than_180_s() -> None:
+    assert WAKE_AFTER == 180.0
+    assert CHECK_EVERY == 60.0
+
+
+@pytest.mark.parametrize(
+    ("last_check_at", "last_done_at", "now", "wake"),
+    [
+        pytest.param(None, None, T0905, True, id="the first check"),
+        pytest.param(
+            T0904,
+            None,
+            T0905,
+            True,
+            id="no end of a loop body (a state saved after a check, before finish)",
+        ),
+        pytest.param(T0904, T0904 + 0.4, T0904 + 0.4 + 60, False, id="a gap of 60 s"),
+        pytest.param(T0904, T0904 + 0.4, T0904 + 0.4 + 180, False, id="a gap of 180 s"),
+        pytest.param(T0904, T0904 + 0.4, T0904 + 0.4 + 181, True, id="a gap of 181 s"),
+        pytest.param(T0904, T0904 + 130, T0904 + 190, False, id="a body of 130 s, then 60 s"),
+        pytest.param(T0904, T0904 + 180, T0904 + 240, False, id="a body of 180 s, then 60 s"),
+        pytest.param(T0904, T0904 + 181, T0904 + 241, True, id="a body of 181 s, then 60 s"),
+        pytest.param(T0904, T0904 + 0.4, T0904 + 0.4, False, id="now at the end of the body"),
+        pytest.param(T0904, T0904, T0904, False, id="now at the last check"),
+        pytest.param(T0904, T0904 + 0.4, T0904 - 0.6, True, id="the clock went back 1 s"),
+        pytest.param(T0904, T0904 + 0.4, T0904 - 60.6, True, id="the clock went back 61 s"),
+        # The clock went back 30 s after a body of 130 s: now is after the last check, but
+        # before the end of the body.
+        pytest.param(T0904, T0904 + 130, T0904 + 100, True, id="the clock went back after a body"),
+        # The clock went back 10 s during the body: now is after the end of the body, but
+        # before the last check.
+        pytest.param(T0904, T0904 - 10, T0904 - 2, True, id="the clock went back in the body"),
+        # The clock went back 140 s after the check at 09:04:00, and the next loop body passed
+        # its bound: it ended at 09:03:40.4 with no check. now is after both times, but a loop
+        # body cannot end before its own check.
+        pytest.param(
+            T0904,
+            T0904 - 19.6,
+            T0904 + 40.4,
+            True,
+            id="the clock went back 140 s before a body with no check",
+        ),
+        # The loop calls finish also after a loop body that passed its bound before the check.
+        pytest.param(
+            None,
+            T0904 + 0.4,
+            T0904 + 60.4,
+            True,
+            id="a body ended before its check: no check since the start",
+        ),
+        pytest.param(T2258, T2258 + 0.4, T0700, True, id="a sleep of 8 h"),
+    ],
+)
+def test_a_wake_check_is_found_by_the_gap_from_the_end_of_the_last_loop_body(
+    last_check_at: float | None, last_done_at: float | None, now: float, wake: bool
+) -> None:
+    state = WatchState(last_check_at=last_check_at, last_done_at=last_done_at)
+
+    assert is_wake(state, now) is wake
+
+
+def test_a_restarted_watcher_makes_a_wake_check_and_keeps_the_rest_of_the_state() -> None:
+    state = _state({KEY: OPEN}, (NEEDS,))
+
+    loaded = restarted(state)
+    # The first loop body after the start passes its bound before the check: the loop calls
+    # only finish (spec 1.11).
+    late = finish(loaded, now=T0904 + 60.4)
+
+    assert loaded == state.model_copy(update={"last_done_at": None, "last_check_at": None})
+    assert late == loaded.model_copy(update={"last_done_at": T0904 + 60.4})
+    assert is_wake(state, T0904 + 60.4) is False
+    assert is_wake(loaded, T0904 + 60.4) is True
+    assert is_wake(late, T0904 + 120.4) is True
+
+
+def test_finish_sets_the_end_of_the_loop_body_as_a_float() -> None:
+    state = _state({KEY: OPEN})
+
+    done = finish(state, now=1795503905)
+
+    assert done == state.model_copy(update={"last_done_at": 1795503905.0})
+    assert type(done.last_done_at) is float
+
+
+def test_each_time_of_a_wake_check_is_a_float_also_for_a_whole_number() -> None:
+    state = _state({KEY: CLOSING}, at=1795503840)
+
+    prepared, wake = prepare(state, now=1795504400, audience=AUDIENCE)
+    outcome = advance(prepared, {}, now=1795504400, zone=HELSINKI, wake=wake)
+
+    assert wake is True
+    assert type(prepared.memory.awake_since) is float
+    assert type(prepared.woke_at) is float
+    assert type(outcome.state.last_check_at) is float
+
+
+def test_a_slow_body_with_a_wait_of_60_s_is_no_wake_and_the_alert_opens() -> None:
+    # T21: each send waits 60 s for Telegram, and the ping 10 s: each body takes 130 s. The next
+    # check comes 60 s after the end of the body.
+    state = _state({}, at=T0904).model_copy(update={"last_done_at": T0904 + 130})
+    found = _found(5)
+
+    state, first, _ = _check(state, T0904 + 190, {KEY: found}, body=130)
+    state, second, outcome = _check(state, T0904 + 380, {KEY: found}, body=130)
+
+    assert (first, second) == (False, False)
+    assert _sent(outcome) == [(4, Kind.NEEDS_A_LOOK, KEY)]
+    assert state.alerts[KEY].phase is Phase.OPEN
+
+
+def test_a_wake_check_starts_the_grace_and_sets_woke_at() -> None:
+    state = _state({KEY: OPEN})
+
+    prepared, wake = prepare(state, now=T0904 + 400, audience=AUDIENCE)
+
+    assert wake is True
+    assert prepared == state.model_copy(
+        update={"memory": Memory(awake_since=T0904 + 400), "woke_at": T0904 + 400}
+    )
+
+
+def test_a_wake_check_keeps_each_other_field_of_the_memory() -> None:
+    # The memory holds the baseline of the dead jobs and the newest failure of each provider. A
+    # wake check moves only the start of the grace.
+    state = _told_state(OLD_BOT)
+
+    prepared, wake = prepare(state, now=T0905 + 400, audience=OLD_BOT)
+
+    assert wake is True
+    assert prepared == state.model_copy(
+        update={
+            "memory": Memory(
+                awake_since=T0905 + 400,
+                dead_base={"publish_feed": 2},
+                failed_at={"model.refused": 1795478590.0},
+            ),
+            "woke_at": T0905 + 400,
+        }
+    )
+
+
+def test_a_normal_check_keeps_the_grace_and_woke_at() -> None:
+    state = _state({KEY: OPEN})
+
+    prepared, wake = prepare(state, now=T0904 + 60.4, audience=AUDIENCE)
+
+    assert wake is False
+    assert prepared == state
+
+
+def test_only_the_first_wake_check_after_a_normal_check_moves_woke_at() -> None:
+    # A watcher that crashes in each second check makes only wake checks: woke_at stays at the
+    # first of them. The grace starts again at each wake check.
+    state, _, _ = _check(WatchState(), T0904, {})
+    first = state.woke_at
+    state, _, _ = _check(restarted(state), T0904 + 70, {})
+    state, _, _ = _check(restarted(state), T0904 + 140, {})
+
+    assert first == T0904
+    assert state.woke_at == T0904
+    assert state.memory.awake_since == T0904 + 140
+    assert state.last_normal_at is None
+
+
+def test_a_wake_check_after_a_normal_check_at_the_same_time_moves_woke_at() -> None:
+    # A normal check at the time of the last wake check came after it.
+    state = WatchState(last_check_at=T0904, last_done_at=T0904, last_normal_at=T0904, woke_at=T0904)
+
+    prepared, wake = prepare(state, now=T0904 + 181, audience=AUDIENCE)
+
+    assert wake is True
+    assert prepared.woke_at == T0904 + 181
+
+
+def test_a_wake_check_after_a_wake_check_keeps_woke_at() -> None:
+    state = WatchState(last_normal_at=T0904 - 60, woke_at=T0904)
+
+    prepared, wake = prepare(state, now=T0904 + 70, audience=AUDIENCE)
+
+    assert wake is True
+    assert prepared.woke_at == T0904
+    assert prepared.memory.awake_since == T0904 + 70
+
+
+def test_a_wake_check_after_the_clock_went_back_starts_the_grace_at_now() -> None:
+    # A wake check at 09:10:40 started the grace, and the last normal check ran at 09:20:00.
+    # Then the clock goes back 1 h, so the next check runs at 08:21:00.4. The grace starts at
+    # this check, not at the later 09:10:40: else it ends at 09:13:40, about 53 min from now.
+    state = _state({KEY: OPEN}, at=T0904 + 960).model_copy(
+        update={"woke_at": T0904 + 400, "memory": Memory(awake_since=T0904 + 400)}
+    )
+    now = T0904 + 960.4 + CHECK_EVERY - 3600
+
+    prepared, wake = prepare(state, now=now, audience=AUDIENCE)
+
+    assert _clock(now) == "08:21:00"
+    assert wake is True
+    assert prepared.memory.awake_since == now
+    assert prepared.woke_at == now
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        pytest.param(PENDING, None, id="pending"),
+        pytest.param(OPEN, OPEN, id="open"),
+        pytest.param(CLOSING, DELIVERED, id="closing"),
+        pytest.param(CLOSED.model_copy(update={"seen": 1}), CLOSED, id="closed"),
+    ],
+)
+def test_a_wake_check_resets_each_phase_and_ignores_each_result(
+    before: Alert, after: Alert | None
+) -> None:
+    notices = {"budget.used": Notice(seen=1), "dead.new": Notice(seen=1, last_at=T0904)}
+    state = _state({KEY: before}, (NEEDS, FINE, OTHER)).model_copy(update={"notices": notices})
+
+    for result in (_found(9), _clear("a mark at 09:08"), UNKNOWN):
+        outcome = advance(state, {KEY: result}, now=T0904 + 400, zone=HELSINKI, wake=True)
+
+        assert outcome.send == ()
+        assert outcome.state == state.model_copy(
+            update={
+                "alerts": {} if after is None else {KEY: after},
+                "notices": {
+                    "budget.used": Notice(seen=0),
+                    "dead.new": Notice(seen=0, last_at=T0904),
+                },
+                "last_check_at": T0904 + 400,
+            }
+        )
+        assert outcome.state.last_normal_at == T0904
+
+
+def test_a_wake_check_logs_each_change_of_phase() -> None:
+    # The log lines come in the order of the keys, not in the order of the dict.
+    state = _state({"c.open": OPEN, "b.closing": CLOSING, "a.pending": PENDING})
+
+    outcome = advance(state, {}, now=T0904 + 400, zone=HELSINKI, wake=True)
+
+    assert outcome.changes == ("a.pending: pending -> none", "b.closing: closing -> open")
+
+
+def test_a_wake_check_moves_a_closing_alert_back_to_open() -> None:
+    # D12: the alert is closing with clear 1 after the check at 22:58:00. The computer sleeps,
+    # and the first check at 07:00:20 is a wake check. Each check gives a clear.
+    closing = Alert(
+        phase=Phase.CLOSING,
+        clear=1,
+        opened_at=T2230,
+        delivered_at=T2230,
+        told=True,
+        problem=BOT_PROBLEM,
+        fix=BOT_FIX,
+        details=BOT_DETAILS,
+    )
+    state = _night(closing)
+    timeline: list[tuple[str, bool, Phase | None, int, list[Kind]]] = []
+
+    for now in (T0700, T0701, T0702):
+        state, wake, outcome = _check(state, now, {BOT: BOT_CLEAR})
+        alert = outcome.state.alerts.get(BOT)
+        phase, clear = (None, 0) if alert is None else (alert.phase, alert.clear)
+        timeline.append(
+            (_clock(now), wake, phase, clear, [message.kind for message in outcome.send])
+        )
+
+    assert timeline == [
+        ("07:00:20", True, Phase.OPEN, 0, []),
+        ("07:01:20", False, Phase.CLOSING, 1, []),
+        ("07:02:20", False, Phase.CLOSED, 0, [Kind.FINE_AGAIN]),
+    ]
+    assert outcome.send[0].text == (
+        "Unshelve is fine again: the bot reaches Telegram again (a mark at 07:01). "
+        "The alert was open for 8 h 32 min."
+    )
+    assert state.alerts == {}
+
+
+def test_a_wake_check_deletes_a_pending_alert_and_its_finding_does_not_count() -> None:
+    # D12: the alert is pending with seen 1. The wake check has a finding, and it deletes the
+    # alert. The next finding is the first again.
+    state = _night(Alert(phase=Phase.PENDING, seen=1, problem=BOT_PROBLEM, fix=BOT_FIX))
+
+    state, wake, woke = _check(state, T0700, {BOT: BOT_FOUND})
+    after_wake = state.alerts
+    state, _, outcome = _check(state, T0701, {BOT: BOT_FOUND})
+
+    assert wake is True
+    assert woke.send == ()
+    assert after_wake == {}
+    assert state.alerts[BOT].phase is Phase.PENDING
+    assert state.alerts[BOT].seen == 1
+    assert outcome.send == ()
+
+
+def test_a_wake_check_sends_no_fine_again_that_waits_and_the_next_normal_check_sends_it() -> None:
+    # D12: the alert is closed with seen 1, and its "fine again" waits: it failed at 22:58.
+    fine = Message(
+        id=2,
+        kind=Kind.FINE_AGAIN,
+        key=BOT,
+        text="Unshelve is fine again: x",
+        tries=1,
+        created_at=T2258,
+    )
+    closed = Alert(
+        phase=Phase.CLOSED,
+        seen=1,
+        opened_at=T2230,
+        delivered_at=T2230,
+        told=True,
+        problem=BOT_PROBLEM,
+        fix=BOT_FIX,
+    )
+    state = _night(closed, (fine,))
+
+    state, wake, woke = _check(state, T0700, {BOT: BOT_FOUND})
+    after_wake = state
+    state, _, normal = _check(state, T0701, {BOT: BOT_FOUND})
+
+    assert wake is True
+    assert woke.send == ()
+    assert after_wake.alerts[BOT].seen == 0
+    assert after_wake.outbox == (fine,)
+    # The finding at 07:01:20 is the first after the wake: the alert stays closed.
+    assert [message.id for message in normal.send] == [2]
+    assert state.alerts == {}
+    assert state.outbox == ()
+
+
+def test_a_finding_at_the_wake_check_does_not_count_and_needs_a_look_comes_at_the_third_check() -> (
+    None
+):
+    # D13: findings at 07:00:20 (a wake check), 07:01:20 and 07:02:20.
+    state = _state({}, at=T2258)
+    timeline: list[tuple[str, bool, Phase | None, list[Kind]]] = []
+
+    for now in (T0700, T0701, T0702):
+        state, wake, outcome = _check(state, now, {BOT: BOT_FOUND})
+        alert = outcome.state.alerts.get(BOT)
+        timeline.append(
+            (
+                _clock(now),
+                wake,
+                None if alert is None else alert.phase,
+                [message.kind for message in outcome.send],
+            )
+        )
+
+    assert timeline == [
+        ("07:00:20", True, None, []),
+        ("07:01:20", False, Phase.PENDING, []),
+        ("07:02:20", False, Phase.OPEN, [Kind.NEEDS_A_LOOK]),
+    ]
+
+
+def test_a_finding_at_the_wake_check_and_a_clear_next_enqueue_nothing() -> None:
+    # D13: a finding at the wake check, then a clear.
+    state = _state({}, at=T2258)
+
+    state, wake, woke = _check(state, T0700, {BOT: BOT_FOUND})
+    state, _, normal = _check(state, T0701, {BOT: BOT_CLEAR})
+
+    assert wake is True
+    assert woke.send == normal.send == ()
+    assert state.alerts == {}
+    assert state.outbox == ()
+    assert state.next_id == 4
+
+
+def test_an_open_alert_stays_open_after_a_restart_and_sends_nothing_at_the_wake_check() -> None:
+    # T1: the watch container starts again. Its "needs a look" waits: it failed before the stop.
+    state = restarted(_state({KEY: OPEN}, (NEEDS,), at=T0905))
+
+    state, wake, woke = _check(state, T0906, {KEY: _clear("a mark at 09:06")})
+    state, _, normal = _check(state, T0906 + 60, {KEY: _clear("a mark at 09:07")})
+
+    assert wake is True
+    assert woke.send == ()
+    assert woke.state.alerts[KEY].phase is Phase.OPEN
+    # The first normal check after the wake sends the "needs a look" that waits.
+    assert [message.id for message in normal.send] == [1]
+    assert state.alerts[KEY].phase is Phase.CLOSING
+
+
+def test_a_wake_check_comes_after_a_restart_also_when_the_first_body_passes_its_bound(
+    tmp_path: Path,
+) -> None:
+    # N1 of the review of c3. The alert of the bot is closing with clear 1 after the check at
+    # 22:58:00, and the watcher stops. It starts again at 22:58:30. Its first loop body passes
+    # the bound of 60 s before the check, so the loop calls only finish, at 22:59:30, and saves
+    # the state (spec 1.11). The next check at 23:00:30 is the first check that runs after the
+    # start: a wake check. A clear from before the stop and one after it must not close the
+    # alert.
+    closing = Alert(
+        phase=Phase.CLOSING,
+        clear=1,
+        opened_at=T2230,
+        delivered_at=T2230,
+        told=True,
+        problem=BOT_PROBLEM,
+        fix=BOT_FIX,
+        details=BOT_DETAILS,
+    )
+    path = tmp_path / "state.json"
+    assert save(path, _night(closing))
+    state = restarted(load(path))
+    state = loads(dumps(finish(state, now=T2258 + 90)))
+    timeline: list[tuple[str, bool, Phase | None, int, list[Kind]]] = []
+    woke: list[WatchState] = []
+
+    for now, proof in ((T2258 + 150, "23:00"), (T2258 + 210.4, "23:01"), (T2258 + 270.8, "23:02")):
+        clear = Clear(key=BOT, clause="the bot reaches Telegram again", proof=f"a mark at {proof}")
+        state, wake, outcome = _check(state, now, {BOT: clear})
+        alert = outcome.state.alerts.get(BOT)
+        phase, clears = (None, 0) if alert is None else (alert.phase, alert.clear)
+        timeline.append(
+            (_clock(now), wake, phase, clears, [message.kind for message in outcome.send])
+        )
+        woke.append(outcome.state)
+
+    assert timeline == [
+        ("23:00:30", True, Phase.OPEN, 0, []),
+        ("23:01:30", False, Phase.CLOSING, 1, []),
+        ("23:02:30", False, Phase.CLOSED, 0, [Kind.FINE_AGAIN]),
+    ]
+    # The grace starts at the wake check. It is the first wake check after the normal check at
+    # 22:58:00, so woke_at moves too.
+    assert woke[0].memory.awake_since == T2258 + 150
+    assert woke[0].woke_at == T2258 + 150
+    assert woke[0].last_normal_at == T2258
+    assert outcome.send[0].text == (
+        "Unshelve is fine again: the bot reaches Telegram again (a mark at 23:02). "
+        "The alert was open for 32 min 31 s."
+    )
+    assert state.alerts == {}
+
+
+def test_a_wake_check_comes_after_a_first_start_also_when_the_first_body_passes_its_bound(
+    tmp_path: Path,
+) -> None:
+    # The first start, with no state file: the first loop body starts at 09:02:00 and passes
+    # its bound, so the loop calls only finish, at 09:03:00. The check at 09:04:00 is the first
+    # check that runs: a wake check. Its finding does not count, and the "needs a look" comes
+    # at the third check.
+    state = restarted(load(tmp_path / "state.json"))
+    state = loads(dumps(finish(state, now=T0904 - 60)))
+    timeline: list[tuple[str, bool, Phase | None, list[Kind]]] = []
+
+    for minutes, now in ((4, T0904), (5, T0905), (6, T0906)):
+        state, wake, outcome = _check(state, now, {KEY: _found(minutes)}, body=0.0)
+        alert = outcome.state.alerts.get(KEY)
+        timeline.append(
+            (
+                _clock(now),
+                wake,
+                None if alert is None else alert.phase,
+                [message.kind for message in outcome.send],
+            )
+        )
+
+    assert timeline == [
+        ("09:04:00", True, None, []),
+        ("09:05:00", False, Phase.PENDING, []),
+        ("09:06:00", False, Phase.OPEN, [Kind.NEEDS_A_LOOK]),
+    ]
+    assert outcome.send[0].text == N_0906
+    assert (state.memory.awake_since, state.woke_at) == (T0904, T0904)
+
+
+def test_a_start_with_a_new_bot_sends_a_new_needs_a_look_at_the_second_normal_check() -> None:
+    # T15: the watcher starts with the bot 222222222, and the worker is still silent. The first
+    # check after the start is a wake check, so the new "needs a look" comes at the third check.
+    state = restarted(_told_state(OLD_BOT))
+    timeline: list[tuple[bool, Phase | None, list[tuple[int, Kind, str | None]]]] = []
+
+    for minutes, now in ((6, T0906 + 0.4), (7, T0906 + 60.4), (8, T0906 + 120.4)):
+        state, wake, outcome = _check(state, now, {KEY: _found(minutes)}, audience=NEW_BOT)
+        alert = outcome.state.alerts.get(KEY)
+        timeline.append((wake, None if alert is None else alert.phase, _sent(outcome)))
+
+    assert timeline == [
+        (True, None, []),
+        (False, Phase.PENDING, []),
+        (False, Phase.OPEN, [(7, Kind.NEEDS_A_LOOK, KEY)]),
+    ]
+    assert state.audience == NEW_BOT
