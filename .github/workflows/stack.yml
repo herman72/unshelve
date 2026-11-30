@@ -40,6 +40,8 @@ jobs:
   quickstart-local:
     name: Quickstart on this computer (docs/quickstart.md)
     runs-on: ubuntu-latest
+    # Usually 2 to 3 min. A hang fails the job here, not after the 6 h of GitHub.
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: The steps of the guide
@@ -115,6 +117,8 @@ jobs:
   quickstart-server:
     name: Quickstart on a server (docs/quickstart.md, Caddy and HTTPS for localhost)
     runs-on: ubuntu-latest
+    # Usually about 2 min. A hang fails the job here, not after the 6 h of GitHub.
+    timeout-minutes: 6
     env:
       # The two values of step 2. For "localhost", Caddy makes the certificate with its own
       # local authority, as no public authority signs that name.

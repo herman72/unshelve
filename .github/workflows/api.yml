@@ -44,6 +44,8 @@ jobs:
   api:
     name: API (lint, types, tests, contract)
     runs-on: ubuntu-latest
+    # Usually 5 to 7 min. A hang fails the job here, not after the 6 h of GitHub.
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: apps/api

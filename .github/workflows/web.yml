@@ -31,6 +31,9 @@ jobs:
   web:
     name: Web (lint, types, build)
     runs-on: ubuntu-latest
+    # Usually under 1 min; the limit leaves room for a cold cache. A hang fails the job here,
+    # not after the 6 h of GitHub.
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -48,6 +51,8 @@ jobs:
   web-e2e:
     name: Web (end-to-end and next dev, against a pretend API)
     runs-on: ubuntu-latest
+    # Usually 1 to 2 min. A hang fails the job here, not after the 6 h of GitHub.
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
