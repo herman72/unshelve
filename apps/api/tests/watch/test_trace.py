@@ -1,4 +1,5 @@
-"""Each invariant of an alert holds on generated traces (docs/learn/55, part 5).
+"""Each invariant of an alert, a notice and the reminder holds on generated traces
+(docs/learn/55, parts 5 and 6).
 
 A trace is a list of steps. Each step is one turn of the loop of the watcher: prepare, advance,
 a try of each message until the first FAILED, finish, and then the state goes through the file.
@@ -16,8 +17,12 @@ The invariants (the spec of m6-7c, section 4.9):
 - I2: an N goes into the outbox only at a normal check with a finding. The check before it, among
   the checks that are not unknown, also has a finding, and no wake check is between the two.
 - I3: a wake check sends nothing, and it puts no message into the outbox.
-- I7: an unknown at a normal check changes no alert and no message of its key.
-- I8: at most one message waits for each key.
+- I4: two delivered reminders are at least 86400 s apart, and at most one reminder waits.
+- I5: at most one notice of the budget is delivered for each local date, and a notice never
+  gets an F.
+- I6: two delivered notices of the dead jobs are at least 3600 s apart.
+- I7: an unknown at a normal check changes no alert, no notice and no message of its key.
+- I8: at most one message waits for each key, and at most one reminder waits.
 - I9: an F needs an N that was delivered in the same episode of the alert.
 - I10: the same trace gives the same outputs, and no clock is read.
 - I12: ``loads(dumps(state)) == state`` for each state, and each value has the exact type of its
@@ -28,6 +33,10 @@ The invariants (the spec of m6-7c, section 4.9):
 - I16: each text starts with the prefix of its kind, and there are three kinds.
 - I17: a loop body of up to 130 s with a wait of 60 s makes no wake check, and an alert with a
   finding at two checks in a row is open.
+
+I4, I5 and I6 count the deliveries for each audience, and for each run of the clock with no
+step back: a clock that goes back can open a gate again. A gate counts from the time of a
+delivery, so the first check after such a step sees a delivery in its future.
 """
 
 import math
@@ -36,6 +45,7 @@ import time
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import date, datetime
 from itertools import pairwise
 from pathlib import Path
 from unittest import mock
@@ -65,7 +75,15 @@ from unshelve.watch.state import (
 )
 
 HELSINKI = ZoneInfo("Europe/Helsinki")
-KEYS = ("bot.silent", "model.refused", "worker.silent")
+ALERTS = ("bot.silent", "model.refused", "worker.silent")
+BUDGET = "budget.used"
+DEAD = "dead.new"
+NOTICES = (BUDGET, DEAD)
+KEYS = (*ALERTS, *NOTICES)
+# The longest time from one delivered reminder to the next, and from one delivered notice of
+# the dead jobs to the next (I4, I6).
+REMIND_GAP = 86400.0
+DEAD_GAP = 3600.0
 # A new bot, a new owner of the same bot, and log mode are each a new audience.
 AUDIENCES = ("telegram:1:2", "telegram:1:5", "telegram:3:2", "log")
 # A normal time (Tue 24 Nov 2026 02:00), 23:58 (Mon 23 Nov 2026), and the end of summer time
@@ -110,6 +128,10 @@ def _result(key: str) -> st.SearchStrategy[Result | None]:
         fix=st.just("run docker compose restart worker"),
         details=st.sampled_from([(), ("New posts wait at Telegram for up to 24 h.",)]),
         after=st.sampled_from([(), ("1 item was saved without a card.",)]),
+        # The totals of the dead jobs, for a notice of the dead jobs.
+        facts=st.sampled_from(
+            [(), (("publish_feed", 3),), (("enrich_item", 1), ("publish_feed", 5))]
+        ),
     )
     clears = st.builds(
         Clear,
@@ -128,7 +150,8 @@ class Step:
     # the bound and then this time: the computer can sleep during the body.
     body: float
     results: dict[str, Result]
-    deliveries: tuple[Delivery, ...]  # one for each message that the loop tries
+    # One for each message that the loop tries: an alert, a notice or the reminder.
+    deliveries: tuple[Delivery, ...]
     audience: str | None  # a new audience, or None for the same one
     restart: bool  # the watcher starts again and loads its file before the check
     # The loop body passes its bound before the check: the loop calls only finish (section 1.11).
@@ -156,8 +179,8 @@ def _steps(restart: bool, timeout_one_in: int) -> st.SearchStrategy[Step]:
         # A send fails in half of the tries, so a cancel and a reopen before "fine again" occur.
         deliveries=st.lists(
             st.sampled_from([Delivery.SENT, Delivery.LOGGED, Delivery.FAILED, Delivery.FAILED]),
-            min_size=len(KEYS),
-            max_size=len(KEYS),
+            min_size=len(KEYS) + 1,
+            max_size=len(KEYS) + 1,
         ).map(tuple),
         audience=_rarely(st.none(), st.sampled_from(AUDIENCES), one_in=25),
         restart=st.just(restart),
@@ -252,9 +275,11 @@ def _exact(state: WatchState) -> WatchState:
 
 
 def _bounded(state: WatchState) -> None:
-    """I8, I15, and the ids: each id waits once and is less than the next id."""
-    keys = [message.key for message in state.outbox]
+    """I4, I8, I15, and the ids: each id waits once and is less than the next id."""
+    keys = [message.key for message in state.outbox if message.kind is not Kind.REMINDER]
     assert len(keys) == len(set(keys)), "I8: at most one message waits for each key"
+    reminders = [message for message in state.outbox if message.kind is Kind.REMINDER]
+    assert len(reminders) <= 1, "I4, I8: at most one reminder waits"
     ids = [message.id for message in state.outbox]
     assert len(ids) == len(set(ids))
     assert all(message_id < state.next_id for message_id in ids)
@@ -265,6 +290,11 @@ def _bounded(state: WatchState) -> None:
 def _good(state: WatchState) -> WatchState:
     _bounded(state)
     return _exact(state)
+
+
+def _day(at: float) -> date:
+    """The local date of a delivery in Europe/Helsinki."""
+    return datetime.fromtimestamp(math.floor(at), HELSINKI).date()
 
 
 def _kind(result: Result | None) -> str | None:
@@ -284,6 +314,11 @@ def _run(
     audience = AUDIENCES[0]  # the audience of the watcher in this step
     checked_for = audience  # the audience of the last check: prepare compares with it
     epoch = 0  # the count of the changes of the audience that a check saw
+    run = 0  # the count of the steps back of the clock
+    # The deliveries of I4, I5 and I6, for each audience and each run of the clock.
+    reminded: dict[tuple[int, int], float] = {}
+    budget_days: dict[tuple[int, int], set[date]] = {}
+    dead_at: dict[tuple[int, int], float] = {}
     model: dict[tuple[int, str], _Key] = {}
     enqueued: dict[int, int] = {}  # the epoch of each message, by its id
     done_at: float | None = None  # the end of the last loop body, also of a body with no check
@@ -300,6 +335,7 @@ def _run(
         if step.audience is not None:
             audience = step.audience
         now = start if done_at is None else done_at + step.dt
+        run += done_at is not None and step.dt < 0
         if step.timeout:
             # The body passes its bound before the check. The loop calls only finish, at the end
             # of the body, and saves the state. No prepare runs, so the state does not see a new
@@ -348,6 +384,7 @@ def _run(
             kind = _kind(step.results.get(key))
             if not wake and kind is None:
                 assert state.alerts.get(key) == prepared.alerts.get(key), "I7"
+                assert state.notices.get(key) == prepared.notices.get(key), "I7"
                 assert [m for m in state.outbox if m.key == key] == [
                     m for m in prepared.outbox if m.key == key
                 ], "I7"
@@ -356,8 +393,9 @@ def _run(
                     assert not wake, "I2: an N only at a normal check"
                     assert (kind, row.last) == ("H", "H"), "I2: an N after two findings in a row"
                 if message.key == key and message.kind == Kind.FINE_AGAIN:
+                    assert key not in NOTICES, "I5: a notice never gets an F"
                     assert row.told, "I9, I13: an F needs a delivered N of this audience"
-            if not wake and kind == "H" and row.last == "H":
+            if not wake and kind == "H" and row.last == "H" and key in ALERTS:
                 assert state.alerts[key].phase is Phase.OPEN, "I17: two findings open an alert"
             if wake:
                 row.last = None
@@ -378,6 +416,22 @@ def _run(
                 break
             assert message.id not in {m.id for m in state.outbox}
             assert enqueued[message.id] == epoch, "I13: a message goes to its own audience"
+            sent_at = now + step.body
+            if message.kind is Kind.REMINDER:
+                last = reminded.get((epoch, run))
+                assert last is None or sent_at - last >= REMIND_GAP, "I4: 24 h between reminders"
+                reminded[epoch, run] = sent_at
+                continue
+            if message.key == BUDGET:
+                days = budget_days.setdefault((epoch, run), set())
+                assert _day(sent_at) not in days, "I5: one notice of the budget for each date"
+                days.add(_day(sent_at))
+                continue
+            if message.key == DEAD:
+                last = dead_at.get((epoch, run))
+                assert last is None or sent_at - last >= DEAD_GAP, "I6: 1 h between notices"
+                dead_at[epoch, run] = sent_at
+                continue
             assert message.key is not None
             row = model[epoch, message.key]
             if message.kind == Kind.NEEDS_A_LOOK:
@@ -440,7 +494,8 @@ _EDGES = st.sampled_from([0.0, math.nextafter(LAST_TIME, 0.0)])
 _NOWS = _EDGES | _TIMES
 _SOME_TIMES = st.none() | _EDGES | _TIMES
 _TEXTS = st.text(max_size=20)
-_KEYS = st.sampled_from(KEYS)
+_KEYS = st.sampled_from(ALERTS)
+_COUNTS = st.dictionaries(st.sampled_from(["enrich_item", "publish_feed"]), st.integers(0, 9))
 _STATES = st.builds(
     WatchState,
     audience=st.none() | st.sampled_from(AUDIENCES),
@@ -449,7 +504,10 @@ _STATES = st.builds(
     last_normal_at=_SOME_TIMES,
     woke_at=_SOME_TIMES,
     memory=st.builds(
-        Memory, awake_since=_NOWS, failed_at=st.dictionaries(_KEYS, _NOWS, max_size=2)
+        Memory,
+        awake_since=_NOWS,
+        dead_base=st.none() | _COUNTS,
+        failed_at=st.dictionaries(_KEYS, _NOWS, max_size=2),
     ),
     alerts=st.dictionaries(
         _KEYS,
@@ -467,17 +525,26 @@ _STATES = st.builds(
             after=st.lists(_TEXTS, max_size=2).map(tuple),
         ),
     ),
-    notices=st.dictionaries(_TEXTS, st.builds(Notice, seen=st.integers(), last_at=_SOME_TIMES)),
+    notices=st.dictionaries(
+        st.sampled_from(NOTICES) | _TEXTS,
+        st.builds(
+            Notice,
+            seen=st.integers(),
+            last_at=_SOME_TIMES,
+            last_day=st.none() | st.dates().map(date.isoformat),
+        ),
+    ),
     reminder_at=_SOME_TIMES,
     outbox=st.lists(
         st.builds(
             Message,
             id=st.integers(0, 5),
             kind=st.sampled_from(Kind),
-            key=st.none() | _KEYS,
+            key=st.none() | st.sampled_from(KEYS),
             text=_TEXTS,
             created_at=_NOWS,
             tries=st.integers(0, 3),
+            facts=_COUNTS,
         ),
         max_size=4,
     ).map(tuple),
@@ -492,7 +559,7 @@ _STATES = st.builds(
     now=_NOWS,
     sent_at=_NOWS,
     done_at=_NOWS,
-    deliveries=st.lists(st.sampled_from(Delivery), min_size=5, max_size=5),
+    deliveries=st.lists(st.sampled_from(Delivery), min_size=8, max_size=8),
 )
 def test_each_time_of_a_new_state_stays_in_the_bound(
     state: WatchState,

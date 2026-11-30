@@ -5,6 +5,7 @@ The times are in Europe/Helsinki. Most examples follow T6 of the spec: the worke
 last mark at 09:00:00 on Tue 24 Nov 2026, and a restart at 09:20 makes it mark again.
 """
 
+import math
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -22,7 +23,14 @@ from unshelve.watch.decide import (
     record,
     restarted,
 )
-from unshelve.watch.limits import CHECK_EVERY, CLOSE_AFTER, OPEN_AFTER, WAKE_AFTER
+from unshelve.watch.limits import (
+    CHECK_EVERY,
+    CLOSE_AFTER,
+    DEAD_EVERY,
+    OPEN_AFTER,
+    REMIND_EVERY,
+    WAKE_AFTER,
+)
 from unshelve.watch.observations import DatabaseView, DeadJobs, Liveness, Observation, Queue
 from unshelve.watch.results import Clear, Finding, Result, Unknown
 from unshelve.watch.rules import evaluate, remember
@@ -1524,3 +1532,939 @@ def test_old_dead_jobs_never_give_a_message() -> None:
     assert state.outbox == ()
     assert state.memory.dead_base == {"enrich_item": 1, "publish_feed": 2}
     assert DEAD not in state.notices
+
+
+# --- The notices: each cell of the table of 4.4 --------------------------------------------
+
+BUDGET = "budget.used"
+# Tue 24 Nov 2026 in Europe/Helsinki (UTC+2): T3.
+T1426 = 1795523160.0
+T1427 = 1795523220.0
+WED0000 = 1795557600.0  # Wed 25 Nov 00:00
+BUDGET_FIX = (
+    "to run more today, raise UNSHELVE_LLM_DAILY_BUDGET_USD in .env, "
+    "then run docker compose up -d --wait"
+)
+BUDGET_FOUND = Finding(
+    key=BUDGET,
+    problem="the daily budget of $1.00 is used ($1.0021 today)",
+    fix=BUDGET_FIX,
+    details=(
+        "1 job waits for the next day.",
+        "Nothing is lost: the job goes on after 00:00 (Europe/Helsinki).",
+        "A higher budget helps only new jobs.",
+    ),
+)
+BUDGET_CLEAR = Clear(key=BUDGET, clause="the daily budget is not used")
+# The notice of T3 at 14:27, character for character.
+N_BUDGET = (
+    "Unshelve needs a look: the daily budget of $1.00 is used ($1.0021 today).\n"
+    "1 job waits for the next day.\n"
+    "Nothing is lost: the job goes on after 00:00 (Europe/Helsinki).\n"
+    "A higher budget helps only new jobs.\n"
+    "Fix: to run more today, raise UNSHELVE_LLM_DAILY_BUDGET_USD in .env, "
+    "then run docker compose up -d --wait."
+)
+WAITS_BUDGET = Message(
+    id=1, kind=Kind.NEEDS_A_LOOK, key=BUDGET, text=N_BUDGET, created_at=T1426, tries=2
+)
+
+# T5: the notice of the dead jobs at 10:02 and at 11:02.
+T1002 = 1795507320.0
+DEAD_FIX = "run docker compose logs --since 2h worker, or open the page /stats"
+DEAD_CLEAR = Clear(key=DEAD, clause="no job failed for good since the last notice")
+
+
+def _dead(new: int, total: int) -> Finding:
+    """The finding of ``new`` publish_feed jobs above the baseline, with a total of ``total``."""
+    return Finding(
+        key=DEAD,
+        problem=f"{new} jobs failed for good (publish_feed: {new})",
+        fix=DEAD_FIX,
+        facts=(("enrich_item", 1), ("publish_feed", total)),
+    )
+
+
+def _n_dead(new: int) -> str:
+    return (
+        f"Unshelve needs a look: {new} jobs failed for good (publish_feed: {new}).\n"
+        "Fix: run docker compose logs --since 2h worker, or open the page /stats."
+    )
+
+
+WAITS_DEAD = Message(
+    id=1,
+    kind=Kind.NEEDS_A_LOOK,
+    key=DEAD,
+    text=_n_dead(3),
+    created_at=T1002,
+    tries=1,
+    facts={"enrich_item": 1, "publish_feed": 5},
+)
+
+
+def _notices(
+    notices: dict[str, Notice],
+    outbox: tuple[Message, ...] = (),
+    *,
+    at: float = T1426,
+    base: dict[str, int] | None = None,
+) -> WatchState:
+    """A state after a normal check at ``at``, with these notices and this outbox."""
+    state = _state({}, outbox, at=at)
+    memory = state.memory.model_copy(update={"dead_base": base})
+    return state.model_copy(update={"notices": notices, "memory": memory})
+
+
+def _notice_after(
+    state: WatchState,
+    now: float,
+    notices: dict[str, Notice],
+    outbox: tuple[Message, ...],
+    next_id: int = 4,
+) -> WatchState:
+    """``state`` after a normal check at ``now``, with these notices, outbox and next id."""
+    return _checked(state, now, {}, outbox, next_id).model_copy(update={"notices": notices})
+
+
+def test_a_notice_about_dead_jobs_comes_at_most_once_an_hour_and_a_reminder_once_a_day() -> None:
+    assert DEAD_EVERY == 3600.0
+    assert REMIND_EVERY == 86400.0
+
+
+def test_a_first_finding_of_a_notice_counts_seen_1_and_enqueues_nothing() -> None:
+    state = _notices({})
+
+    outcome = _advance(state, {BUDGET: BUDGET_FOUND}, T1427)
+
+    assert outcome.state == _notice_after(state, T1427, {BUDGET: Notice(seen=1)}, ())
+    assert outcome.send == ()
+    assert outcome.changes == ()
+
+
+def test_the_second_finding_of_the_budget_enqueues_needs_a_look_with_no_facts() -> None:
+    state = _notices({BUDGET: Notice(seen=1)})
+
+    outcome = _advance(state, {BUDGET: BUDGET_FOUND}, T1427)
+
+    message = Message(id=4, kind=Kind.NEEDS_A_LOOK, key=BUDGET, text=N_BUDGET, created_at=T1427)
+    assert outcome.state == _notice_after(
+        state, T1427, {BUDGET: Notice(seen=2)}, (message,), next_id=5
+    )
+    assert _sent(outcome) == [(4, Kind.NEEDS_A_LOOK, BUDGET)]
+    assert outcome.send[0].text == N_BUDGET
+    assert outcome.changes == ()
+
+
+def test_the_second_finding_of_dead_jobs_enqueues_needs_a_look_with_the_totals() -> None:
+    state = _notices({DEAD: Notice(seen=1)}, at=T1002 - 60)
+
+    outcome = _advance(state, {DEAD: _dead(3, 5)}, T1002)
+
+    message = Message(
+        id=4,
+        kind=Kind.NEEDS_A_LOOK,
+        key=DEAD,
+        text=_n_dead(3),
+        created_at=T1002,
+        facts={"enrich_item": 1, "publish_feed": 5},
+    )
+    assert outcome.state == _notice_after(
+        state, T1002, {DEAD: Notice(seen=2)}, (message,), next_id=5
+    )
+    assert type(outcome.state.outbox[0].facts) is dict
+
+
+def test_a_notice_takes_each_text_of_its_finding() -> None:
+    found = Finding(
+        key=DEAD,
+        problem="1 job failed for good (publish_feed: 1)",
+        fix=DEAD_FIX,
+        details=("The last error: cannot run git: [Errno 2] No such file or directory: 'git'.",),
+        after=("An after line is never in a notice.",),
+        facts=(("publish_feed", 3),),
+    )
+
+    outcome = _advance(_notices({DEAD: Notice(seen=1)}), {DEAD: found}, T1427)
+
+    assert [message.text for message in outcome.send] == [
+        "Unshelve needs a look: 1 job failed for good (publish_feed: 1).\n"
+        "The last error: cannot run git: [Errno 2] No such file or directory: 'git'.\n"
+        "Fix: run docker compose logs --since 2h worker, or open the page /stats."
+    ]
+
+
+def test_a_finding_renders_a_waiting_budget_notice_again_and_keeps_its_id_time_and_tries() -> None:
+    found = Finding(
+        key=BUDGET,
+        problem="the daily budget of $1.00 is used ($1.0107 today)",
+        fix=BUDGET_FIX,
+        details=BUDGET_FOUND.details,
+    )
+    state = _notices({BUDGET: Notice(seen=2)}, (WAITS_BUDGET, OTHER))
+
+    outcome = _advance(state, {BUDGET: found}, T1427)
+
+    waits = WAITS_BUDGET.model_copy(
+        update={"text": N_BUDGET.replace("$1.0021 today", "$1.0107 today")}
+    )
+    assert outcome.state == _notice_after(state, T1427, {BUDGET: Notice(seen=3)}, (waits, OTHER))
+
+
+def test_d7_a_finding_renders_a_waiting_dead_notice_again_with_the_new_text_and_facts() -> None:
+    # D7: the notice over the baseline {"publish_feed": 2} waits with the totals 5. The totals
+    # grow to 7: the notice that waits says 5 jobs, and its facts are 7.
+    waiting = WAITS_DEAD.model_copy(update={"facts": {"publish_feed": 5}})
+    state = _notices({DEAD: Notice(seen=2)}, (waiting,), at=T1002, base={"publish_feed": 2})
+
+    after, outcome = _steps(state, _seen(T1002 + 60, (("publish_feed", 7),)), T1002 + 60)
+
+    assert after.outbox == (
+        waiting.model_copy(update={"text": _n_dead(5), "facts": {"publish_feed": 7}}),
+    )
+    assert [message.id for message in outcome.send] == [1]
+    assert after.notices == {DEAD: Notice(seen=3)}
+    assert after.memory.dead_base == {"publish_feed": 2}
+
+
+def test_d7_the_delivery_of_the_merged_notice_moves_the_baseline_to_its_facts() -> None:
+    waiting = WAITS_DEAD.model_copy(update={"facts": {"publish_feed": 5}})
+    state = _notices({DEAD: Notice(seen=2)}, (waiting,), at=T1002, base={"publish_feed": 2})
+    after, _ = _steps(state, _seen(T1002 + 60, (("publish_feed", 7),)), T1002 + 60)
+
+    delivered = record(after, 1, Delivery.SENT, now=T1002 + 61, zone=HELSINKI)
+
+    assert delivered.memory.dead_base == {"publish_feed": 7}
+    assert delivered.outbox == ()
+
+
+@pytest.mark.parametrize(
+    ("notice", "now"),
+    [
+        pytest.param(
+            Notice(seen=2, last_at=T1426 - 600, last_day="2026-11-24"), T1427, id="the same date"
+        ),
+        pytest.param(
+            Notice(seen=5, last_at=WED0000 - 3600, last_day="2026-11-24"),
+            WED0000 - 1,
+            id="23:59:59",
+        ),
+        pytest.param(
+            Notice(seen=5, last_at=WED0000 - 3600, last_day="2026-11-24"),
+            math.nextafter(WED0000, 0.0),
+            id="the last float before 00:00",
+        ),
+    ],
+)
+def test_the_budget_gate_is_closed_on_the_local_date_of_the_last_delivery(
+    notice: Notice, now: float
+) -> None:
+    state = _notices({BUDGET: notice}, at=now - 60)
+
+    outcome = _advance(state, {BUDGET: BUDGET_FOUND}, now)
+
+    assert outcome.state == _notice_after(
+        state, now, {BUDGET: notice.model_copy(update={"seen": notice.seen + 1})}, ()
+    )
+
+
+@pytest.mark.parametrize(
+    ("notice", "now"),
+    [
+        pytest.param(Notice(seen=1), T1427, id="no delivery yet"),
+        pytest.param(
+            Notice(seen=5, last_at=WED0000 - 3600, last_day="2026-11-24"), WED0000, id="00:00"
+        ),
+        pytest.param(
+            Notice(seen=1, last_at=T1427 - 86400, last_day="2026-11-23"),
+            T1427,
+            id="the day before",
+        ),
+    ],
+)
+def test_the_budget_gate_opens_on_a_new_local_date(notice: Notice, now: float) -> None:
+    state = _notices({BUDGET: notice}, at=now - 60)
+
+    outcome = _advance(state, {BUDGET: BUDGET_FOUND}, now)
+
+    assert [message.key for message in outcome.state.outbox] == [BUDGET]
+    assert outcome.state.notices == {BUDGET: notice.model_copy(update={"seen": notice.seen + 1})}
+
+
+# The end of summer time: Sun 25 Oct 2026 has 25 h in Europe/Helsinki.
+SAT2359 = 1792875540.0  # Sat 24 Oct 23:59 (UTC+3)
+SUN0000 = 1792875600.0
+SUN0001 = 1792875660.0
+SUN0030 = 1792877400.0  # Sun 25 Oct 00:30 (UTC+3)
+SUN2329 = 1792963740.0
+SUN2330 = 1792963800.0  # Sun 25 Oct 23:30 (UTC+2)
+MON0000 = 1792965600.0  # Mon 26 Oct 00:00 (UTC+2)
+
+
+def _deliver(state: WatchState, now: float, results: dict[str, Result]) -> tuple[WatchState, bool]:
+    """A normal check at ``now``, and the delivery of each message at ``now``. True if a notice
+    of the budget was delivered."""
+    outcome = _advance(state, results, now)
+    state = outcome.state
+    for message in outcome.send:
+        state = record(state, message.id, Delivery.SENT, now=now, zone=HELSINKI)
+    return state, any(message.key == BUDGET for message in outcome.send)
+
+
+def test_d6_the_dst_day_gives_one_budget_notice_also_86400_s_later() -> None:
+    state = _notices({BUDGET: Notice(seen=1)}, at=SUN0030 - 60)
+
+    state, first = _deliver(state, SUN0030, {BUDGET: BUDGET_FOUND})
+    state, _ = _deliver(state, SUN0030 + 60, {BUDGET: BUDGET_CLEAR})
+    state, before = _deliver(state, SUN2329, {BUDGET: BUDGET_FOUND})
+    state, second = _deliver(state, SUN2330, {BUDGET: BUDGET_FOUND})
+    state, monday = _deliver(state, MON0000, {BUDGET: BUDGET_FOUND})
+
+    assert SUN2330 - SUN0030 == 86400.0
+    assert (first, before, second, monday) == (True, False, False, True)
+    assert state.notices[BUDGET] == Notice(seen=3, last_at=MON0000, last_day="2026-10-26")
+
+
+def test_d6_a_budget_notice_at_2359_and_one_at_0001_are_both_delivered() -> None:
+    unknown = Unknown(key=BUDGET, why="the watcher cannot read the database")
+    state = _notices({BUDGET: Notice(seen=1)}, at=SAT2359 - 60)
+
+    state, first = _deliver(state, SAT2359, {BUDGET: BUDGET_FOUND})
+    day = state.notices[BUDGET].last_day
+    state, midnight = _deliver(state, SUN0000, {BUDGET: unknown})
+    state, second = _deliver(state, SUN0001, {BUDGET: BUDGET_FOUND})
+
+    assert (first, midnight, second) == (True, False, True)
+    assert (day, state.notices[BUDGET].last_day) == ("2026-10-24", "2026-10-25")
+
+
+@pytest.mark.parametrize(
+    ("since", "enqueued"),
+    [
+        pytest.param(1800.0, False, id="1800 s"),
+        pytest.param(3599.0, False, id="3599 s"),
+        pytest.param(3600.0, True, id="3600 s"),
+        pytest.param(3601.0, True, id="3601 s"),
+    ],
+)
+def test_the_dead_gate_opens_3600_s_after_the_last_delivery(since: float, enqueued: bool) -> None:
+    notice = Notice(seen=1, last_at=T1002, last_day="2026-11-24")
+    state = _notices({DEAD: notice}, at=T1002 + since - 60)
+
+    outcome = _advance(state, {DEAD: _dead(2, 7)}, T1002 + since)
+
+    assert [message.key for message in outcome.state.outbox] == ([DEAD] if enqueued else [])
+    assert outcome.state.notices == {DEAD: notice.model_copy(update={"seen": 2})}
+
+
+def test_the_dead_gate_stays_closed_while_its_last_delivery_is_in_the_future() -> None:
+    # The clock went back 1 h. The jobs stay above the baseline, so no count is lost.
+    notice = Notice(seen=4, last_at=T1002, last_day="2026-11-24")
+    state = _notices({DEAD: notice}, at=T1002 - 3600)
+
+    outcome = _advance(state, {DEAD: _dead(2, 7)}, T1002 - 3540)
+
+    assert outcome.state.outbox == ()
+
+
+def test_the_dead_gate_stays_closed_2_h_after_the_clock_went_back() -> None:
+    # The notice went out at 10:02, and then the clock went back 2 h. At 08:11 by the new clock,
+    # the last delivery is 6660 s in the future. The gate opens 3600 s after the delivery, at
+    # 11:02 by the new clock, not 3600 s after 10:02 in each direction.
+    notice = Notice(seen=1, last_at=T1002, last_day="2026-11-24")
+    state = _notices({DEAD: notice}, at=T1002 - 6720)
+
+    outcome = _advance(state, {DEAD: _dead(2, 7)}, T1002 - 6660)
+
+    assert outcome.state == _notice_after(
+        state, T1002 - 6660, {DEAD: notice.model_copy(update={"seen": 2})}, ()
+    )
+
+
+def test_after_the_clock_went_back_over_midnight_the_earlier_date_has_its_own_budget_notice() -> (
+    None
+):
+    # The gate compares the local dates: a delivery on Wed does not close Tue. So a clock that
+    # goes back over midnight can give a second notice on one date (the spec of m6-7c, I5 holds
+    # for each run of the clock with no step back).
+    notice = Notice(seen=3, last_at=WED0000 + 300, last_day="2026-11-25")
+    state = _notices({BUDGET: notice}, at=WED0000 - 660)
+
+    outcome = _advance(state, {BUDGET: BUDGET_FOUND}, WED0000 - 600)
+
+    assert [message.key for message in outcome.state.outbox] == [BUDGET]
+
+
+def test_a_clear_on_a_notice_with_no_record_keeps_no_record() -> None:
+    state = _notices({}, (OTHER,))
+
+    outcome = _advance(state, {BUDGET: BUDGET_CLEAR, DEAD: DEAD_CLEAR}, T1427)
+
+    assert outcome.state == _notice_after(state, T1427, {}, (OTHER,))
+
+
+def test_a_clear_drops_a_waiting_budget_notice_and_sets_seen_0() -> None:
+    notice = Notice(seen=4, last_at=T1426 - 86400, last_day="2026-11-23")
+    state = _notices({BUDGET: notice}, (WAITS_BUDGET, OTHER))
+
+    outcome = _advance(state, {BUDGET: BUDGET_CLEAR}, T1427)
+
+    assert outcome.state == _notice_after(
+        state, T1427, {BUDGET: notice.model_copy(update={"seen": 0})}, (OTHER,)
+    )
+    assert outcome.changes == ()
+
+
+def test_a_clear_keeps_a_waiting_dead_notice_and_sets_seen_0() -> None:
+    # The jobs stay dead, so the notice still goes out.
+    state = _notices({DEAD: Notice(seen=4)}, (WAITS_DEAD, OTHER), at=T1002)
+
+    outcome = _advance(state, {DEAD: DEAD_CLEAR}, T1002 + 60)
+
+    assert outcome.state == _notice_after(
+        state, T1002 + 60, {DEAD: Notice(seen=0)}, (WAITS_DEAD, OTHER)
+    )
+    assert [message.id for message in outcome.send] == [1, 3]
+
+
+@pytest.mark.parametrize(
+    ("notices", "outbox"),
+    [
+        pytest.param({BUDGET: Notice(seen=1)}, (OTHER,), id="budget, seen 1"),
+        pytest.param(
+            {BUDGET: Notice(seen=3, last_at=T1426 - 86400, last_day="2026-11-23")},
+            (WAITS_BUDGET, OTHER),
+            id="budget, waits",
+        ),
+        pytest.param(
+            {DEAD: Notice(seen=2, last_at=T1002, last_day="2026-11-24")},
+            (OTHER,),
+            id="dead, gate closed",
+        ),
+        pytest.param({DEAD: Notice(seen=3)}, (WAITS_DEAD,), id="dead, waits"),
+    ],
+)
+@pytest.mark.parametrize("unknown", [True, False], ids=["unknown", "no result"])
+def test_an_unknown_changes_no_notice_and_no_message(
+    notices: dict[str, Notice], outbox: tuple[Message, ...], unknown: bool
+) -> None:
+    state = _notices(notices, outbox, base={"publish_feed": 2})
+    results: dict[str, Result] = (
+        {key: Unknown(key=key, why="the watcher cannot read the database") for key in notices}
+        if unknown
+        else {}
+    )
+
+    outcome = _advance(state, results, T1427)
+
+    assert outcome.state == _notice_after(state, T1427, notices, outbox)
+
+
+def test_a_notice_waits_once_also_when_its_gate_opens_again() -> None:
+    # The notice of 10:02 failed, so it still waits at 11:02: the open gate adds no second one.
+    notice = Notice(seen=60, last_at=T1002 - 3600, last_day="2026-11-24")
+    state = _notices({DEAD: notice}, (WAITS_DEAD,), at=T1002 + 3540)
+
+    outcome = _advance(state, {DEAD: _dead(5, 7)}, T1002 + 3600)
+
+    assert [message.id for message in outcome.state.outbox] == [1]
+    assert outcome.state.next_id == 4
+
+
+def test_a_finding_renders_a_waiting_notice_again_also_while_its_gate_is_closed() -> None:
+    # The notice of 10:02 was delivered. The next one went into the outbox at 11:03, and its send
+    # failed. Then the clock went back about 1 h: at 10:20:40 the gate is closed again, but the
+    # notice that waits still gets the newest text and facts.
+    notice = Notice(seen=1, last_at=T1002, last_day="2026-11-24")
+    waiting = Message(
+        id=3,
+        kind=Kind.NEEDS_A_LOOK,
+        key=DEAD,
+        text=_n_dead(2),
+        created_at=T1002 + 3660,
+        tries=2,
+        facts={"enrich_item": 1, "publish_feed": 4},
+    )
+    state = _notices({DEAD: notice}, (waiting,), at=T1002 + 1060, base={"publish_feed": 2})
+
+    outcome = _advance(state, {DEAD: _dead(5, 7)}, T1002 + 1120)
+
+    rendered = waiting.model_copy(
+        update={"text": _n_dead(5), "facts": {"enrich_item": 1, "publish_feed": 7}}
+    )
+    assert outcome.state == _notice_after(
+        state, T1002 + 1120, {DEAD: notice.model_copy(update={"seen": 2})}, (rendered,)
+    )
+    assert outcome.send == (Outgoing(id=3, kind=Kind.NEEDS_A_LOOK, key=DEAD, text=_n_dead(5)),)
+
+
+# Wed 25 Nov 2026 in Europe/Helsinki: the first checks after a sleep.
+WED0700 = 1795582800.0
+WED0701 = 1795582860.0
+# The notice of the budget of Wed, character for character.
+N_BUDGET_WED = (
+    "Unshelve needs a look: the daily budget of $1.00 is used ($1.0042 today).\n"
+    "3 jobs wait for the next day.\n"
+    "Nothing is lost: the jobs go on after 00:00 (Europe/Helsinki).\n"
+    "A higher budget helps only new jobs.\n"
+    "Fix: to run more today, raise UNSHELVE_LLM_DAILY_BUDGET_USD in .env, "
+    "then run docker compose up -d --wait."
+)
+
+
+def test_the_first_finding_after_a_wake_check_renders_a_waiting_budget_notice_again() -> None:
+    # The notice of Tue ($1.0021) failed two times, and then the computer slept. The wake check
+    # at Wed 07:00 set seen 0. The normal check at 07:01 sends the notice that waits, so the
+    # notice gets the text of its finding: $1.0042 and 3 jobs, the numbers of Wed.
+    found = Finding(
+        key=BUDGET,
+        problem="the daily budget of $1.00 is used ($1.0042 today)",
+        fix=BUDGET_FIX,
+        details=(
+            "3 jobs wait for the next day.",
+            "Nothing is lost: the jobs go on after 00:00 (Europe/Helsinki).",
+            "A higher budget helps only new jobs.",
+        ),
+    )
+    state = _notices({BUDGET: Notice(seen=0)}, (WAITS_BUDGET, OTHER), at=WED0700)
+
+    outcome = _advance(state, {BUDGET: found}, WED0701)
+
+    waits = WAITS_BUDGET.model_copy(update={"text": N_BUDGET_WED})
+    assert outcome.state == _notice_after(state, WED0701, {BUDGET: Notice(seen=1)}, (waits, OTHER))
+    assert outcome.send == (
+        Outgoing(id=1, kind=Kind.NEEDS_A_LOOK, key=BUDGET, text=N_BUDGET_WED),
+        Outgoing(id=3, kind=Kind.NEEDS_A_LOOK, key="web.down", text=OTHER.text),
+    )
+
+
+def test_the_first_finding_after_a_restart_renders_a_waiting_dead_notice_again() -> None:
+    # The notice of 3 jobs (the totals 5) waits, and the watcher starts again. After the wake
+    # check, the first finding counts 4 jobs: the notice that waits gets its text and the
+    # totals 6 as its facts, so its delivery moves the baseline past each of the 4 jobs.
+    notice = Notice(seen=0, last_at=T1002 - 7200, last_day="2026-11-24")
+    state = _notices({DEAD: notice}, (WAITS_DEAD,), at=T1002 + 120, base={"publish_feed": 2})
+
+    outcome = _advance(state, {DEAD: _dead(4, 6)}, T1002 + 180)
+
+    rendered = WAITS_DEAD.model_copy(
+        update={"text": _n_dead(4), "facts": {"enrich_item": 1, "publish_feed": 6}}
+    )
+    assert outcome.state == _notice_after(
+        state, T1002 + 180, {DEAD: notice.model_copy(update={"seen": 1})}, (rendered,)
+    )
+    assert outcome.send == (Outgoing(id=1, kind=Kind.NEEDS_A_LOOK, key=DEAD, text=_n_dead(4)),)
+
+
+def test_a_notice_never_gets_fine_again_and_opens_no_alert() -> None:
+    state = _notices({BUDGET: Notice(seen=1), DEAD: Notice(seen=1)})
+
+    first = _advance(state, {BUDGET: BUDGET_FOUND, DEAD: _dead(3, 5)}, T1427)
+    second = _advance(first.state, {BUDGET: BUDGET_CLEAR, DEAD: DEAD_CLEAR}, T1427 + 60)
+    third = _advance(second.state, {BUDGET: BUDGET_CLEAR, DEAD: DEAD_CLEAR}, T1427 + 120)
+
+    assert third.state.alerts == {}
+    assert [message.kind for message in third.state.outbox] == [Kind.NEEDS_A_LOOK]
+    assert first.changes == second.changes == third.changes == ()
+
+
+def test_a_wake_check_resets_seen_of_each_notice_and_sends_no_waiting_notice() -> None:
+    state = _notices({BUDGET: Notice(seen=4), DEAD: Notice(seen=1)}, (WAITS_DEAD,), at=T2258)
+
+    night, wake, outcome = _check(state, T0700, {BUDGET: BUDGET_FOUND, DEAD: _dead(3, 5)})
+    day, _, later = _check(night, T0701, {BUDGET: BUDGET_FOUND, DEAD: _dead(3, 5)})
+
+    assert wake is True
+    assert outcome.send == ()
+    assert outcome.state.notices == {BUDGET: Notice(seen=0), DEAD: Notice(seen=0)}
+    assert _sent(later) == [(1, Kind.NEEDS_A_LOOK, DEAD)]
+    assert day.notices[BUDGET] == Notice(seen=1)
+
+
+def test_a_finding_at_the_wake_check_does_not_count_for_a_notice() -> None:
+    state = _notices({}, at=T2258)
+    sent: list[list[tuple[int, Kind, str | None]]] = []
+
+    for now in (T0700, T0701, T0702):
+        state, _, outcome = _check(state, now, {BUDGET: BUDGET_FOUND})
+        sent.append(_sent(outcome))
+
+    assert sent == [[], [], [(4, Kind.NEEDS_A_LOOK, BUDGET)]]
+
+
+def test_a_restart_keeps_the_gate_of_a_notice() -> None:
+    notice = Notice(seen=2, last_at=T1426 - 600, last_day="2026-11-24")
+    state = restarted(_notices({BUDGET: notice}))
+
+    state, _, first = _check(state, T1427, {BUDGET: BUDGET_FOUND})
+    state, _, second = _check(state, T1427 + 60, {BUDGET: BUDGET_FOUND})
+    state, _, third = _check(state, T1427 + 120, {BUDGET: BUDGET_FOUND})
+
+    assert first.send == second.send == third.send == ()
+    assert state.notices[BUDGET].last_day == "2026-11-24"
+
+
+# --- record of a notice -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("delivery", [Delivery.SENT, Delivery.LOGGED])
+def test_a_delivered_budget_notice_sets_the_time_and_the_local_date(delivery: Delivery) -> None:
+    notice = Notice(seen=2, last_at=T1426 - 86400, last_day="2026-11-23")
+    state = _notices({BUDGET: notice}, (WAITS_BUDGET, OTHER), base={"publish_feed": 2})
+
+    delivered = record(state, 1, delivery, now=T1427, zone=HELSINKI)
+
+    assert delivered == state.model_copy(
+        update={
+            "outbox": (OTHER,),
+            "notices": {BUDGET: Notice(seen=2, last_at=T1427, last_day="2026-11-24")},
+        }
+    )
+    assert type(delivered.notices[BUDGET].last_at) is float
+
+
+@pytest.mark.parametrize("delivery", [Delivery.SENT, Delivery.LOGGED])
+def test_a_delivered_dead_notice_moves_the_baseline_to_its_facts(delivery: Delivery) -> None:
+    state = _notices({DEAD: Notice(seen=2)}, (WAITS_DEAD,), at=T1002, base={"publish_feed": 2})
+
+    delivered = record(state, 1, delivery, now=T1002, zone=HELSINKI)
+
+    assert delivered == state.model_copy(
+        update={
+            "outbox": (),
+            "notices": {DEAD: Notice(seen=2, last_at=T1002, last_day="2026-11-24")},
+            "memory": state.memory.model_copy(
+                update={"dead_base": {"enrich_item": 1, "publish_feed": 5}}
+            ),
+        }
+    )
+    assert type(delivered.memory.dead_base) is dict
+
+
+def test_a_delivered_dead_notice_sets_the_baseline_to_its_facts_alone() -> None:
+    # The baseline holds fetch_item 4, and the facts of the message do not hold fetch_item. The
+    # baseline becomes the facts, not the old baseline with the facts over it.
+    state = _notices(
+        {DEAD: Notice(seen=2)},
+        (WAITS_DEAD,),
+        at=T1002,
+        base={"fetch_item": 4, "publish_feed": 2},
+    )
+
+    delivered = record(state, 1, Delivery.SENT, now=T1002, zone=HELSINKI)
+
+    assert delivered.memory.dead_base == {"enrich_item": 1, "publish_feed": 5}
+
+
+def test_a_failed_notice_adds_1_to_tries_and_moves_no_gate_and_no_baseline() -> None:
+    state = _notices({DEAD: Notice(seen=2)}, (WAITS_DEAD,), at=T1002, base={"publish_feed": 2})
+
+    failed = record(state, 1, Delivery.FAILED, now=T1002, zone=HELSINKI)
+
+    assert failed == state.model_copy(
+        update={"outbox": (WAITS_DEAD.model_copy(update={"tries": 2}),)}
+    )
+
+
+def test_a_second_record_of_a_delivered_notice_changes_nothing() -> None:
+    state = _notices({DEAD: Notice(seen=2)}, (WAITS_DEAD,), at=T1002, base={"publish_feed": 2})
+    delivered = record(state, 1, Delivery.SENT, now=T1002, zone=HELSINKI)
+
+    again = record(delivered, 1, Delivery.SENT, now=T1002 + 3600, zone=HELSINKI)
+
+    assert again == delivered
+
+
+def test_a_delivered_notice_with_no_record_gets_one() -> None:
+    # A state file can hold such a message.
+    state = _notices({}, (WAITS_BUDGET,))
+
+    delivered = record(state, 1, Delivery.SENT, now=T1427, zone=HELSINKI)
+
+    assert delivered.notices == {BUDGET: Notice(seen=0, last_at=T1427, last_day="2026-11-24")}
+
+
+def test_each_time_that_record_sets_is_a_float_also_for_a_whole_number() -> None:
+    # The file writes 1795523220 for a whole number, and 1795523220.0 for a float.
+    reminder = Message(id=4, kind=Kind.REMINDER, key=None, text=R_WED0205, created_at=WED0205)
+    state = _notices({}, (WAITS_BUDGET, WAITS_DEAD.model_copy(update={"id": 2}), reminder))
+    whole = 1795523220
+
+    for message_id in (1, 2, 4):
+        state = record(state, message_id, Delivery.SENT, now=whole, zone=HELSINKI)
+
+    assert [type(notice.last_at) for notice in state.notices.values()] == [float, float]
+    assert type(state.reminder_at) is float
+    assert '"last_at":1795523220.0' in dumps(state)
+    assert '"reminder_at":1795523220.0' in dumps(state)
+
+
+@pytest.mark.parametrize(
+    ("now", "day"),
+    [
+        pytest.param(WED0000 - 1, "2026-11-24", id="23:59:59"),
+        pytest.param(math.nextafter(WED0000, 0.0), "2026-11-24", id="the last float before 00:00"),
+        pytest.param(WED0000, "2026-11-25", id="00:00"),
+        pytest.param(SUN0030, "2026-10-25", id="00:30 in summer time"),
+        pytest.param(SUN2330, "2026-10-25", id="23:30 of the day with 25 h"),
+    ],
+)
+def test_the_local_date_of_a_delivery_is_the_date_of_its_whole_second(now: float, day: str) -> None:
+    delivered = record(_notices({}, (WAITS_BUDGET,)), 1, Delivery.SENT, now=now, zone=HELSINKI)
+
+    assert delivered.notices[BUDGET].last_day == day
+
+
+def test_the_local_date_comes_from_the_zone() -> None:
+    # 23:30 in Helsinki is 21:30 in UTC, and 00:30 in Helsinki is 22:30 of the day before.
+    delivered = record(
+        _notices({}, (WAITS_BUDGET,)), 1, Delivery.SENT, now=SUN0030, zone=ZoneInfo("UTC")
+    )
+
+    assert delivered.notices[BUDGET].last_day == "2026-10-24"
+
+
+# --- D5: the reminder ---------------------------------------------------------------------
+
+# The alert of the model opened at Tue 02:05, and its "needs a look" was delivered at 02:05.
+WED0205 = 1795565100.0  # Wed 25 Nov 02:05
+WED0505 = 1795575900.0
+THU0205 = 1795651500.0  # Thu 26 Nov 02:05
+THU0505 = 1795662300.0
+MODEL_OPEN = Alert(
+    phase=Phase.OPEN,
+    opened_at=T0205,
+    delivered_at=T0205,
+    told=True,
+    problem=MODEL_FOUND.problem,
+    fix=MODEL_FOUND.fix,
+)
+R_WED0205 = (
+    "Unshelve reminder: 1 alert still open.\n"
+    "- Open since Tue 24 Nov 02:05 (1 d): the Claude API refuses the key "
+    "(401 authentication_error). Fix: put a working ANTHROPIC_API_KEY into .env, run docker "
+    "compose up -d --wait, then run docker compose exec worker unshelve llm check."
+)
+
+
+def _reminders(state: WatchState, now: float) -> list[Message]:
+    return [m for m in _advance(state, {}, now).state.outbox if m.kind == Kind.REMINDER]
+
+
+@pytest.mark.parametrize(
+    ("since", "due"),
+    [
+        pytest.param(86399.0, False, id="86399 s"),
+        pytest.param(86400.0, True, id="86400 s"),
+        pytest.param(86401.0, True, id="86401 s"),
+    ],
+)
+def test_the_reminder_is_due_86400_s_after_the_first_delivery(since: float, due: bool) -> None:
+    state = _state({MODEL: MODEL_OPEN}, at=T0205 + since - 60)
+
+    reminders = _reminders(state, T0205 + since)
+
+    assert len(reminders) == (1 if due else 0)
+
+
+def test_the_reminder_lists_the_open_alert_with_its_newest_texts() -> None:
+    state = _state({MODEL: MODEL_OPEN}, (OTHER,), at=WED0205 - 60)
+
+    outcome = _advance(state, {}, WED0205)
+
+    reminder = Message(id=4, kind=Kind.REMINDER, key=None, text=R_WED0205, created_at=WED0205)
+    assert outcome.state == _checked(state, WED0205, {MODEL: MODEL_OPEN}, (OTHER, reminder), 5)
+    assert _sent(outcome) == [(3, Kind.NEEDS_A_LOOK, "web.down"), (4, Kind.REMINDER, None)]
+
+
+def test_the_base_of_the_reminder_is_the_delivery_not_the_opening() -> None:
+    # The "needs a look" failed for 3 h: the first reminder is due 24 h after its delivery.
+    alert = MODEL_OPEN.model_copy(update={"delivered_at": T0205 + 10800})
+    state = _state({MODEL: alert}, at=WED0205 - 60)
+
+    assert _reminders(state, WED0205) == []
+    assert len(_reminders(state, WED0505)) == 1
+
+
+def test_d5_a_reminder_that_failed_for_3_h_sets_the_base_at_its_delivery() -> None:
+    state = _state({MODEL: MODEL_OPEN}, at=WED0205 - 60)
+    outcome = _advance(state, {}, WED0205)
+    state = record(outcome.state, 4, Delivery.FAILED, now=WED0205, zone=HELSINKI)
+    for hour in (1, 2):
+        outcome = _advance(state, {}, WED0205 + 3600 * hour)
+        state = record(outcome.state, 4, Delivery.FAILED, now=WED0205 + 3600 * hour, zone=HELSINKI)
+    outcome = _advance(state, {}, WED0505)
+    delivered = record(outcome.state, 4, Delivery.SENT, now=WED0505, zone=HELSINKI)
+
+    assert [message.text for message in outcome.send] == [R_WED0205.replace("(1 d)", "(1 d 3 h)")]
+    assert outcome.state.outbox[0].tries == 3
+    assert outcome.state.outbox[0].created_at == WED0205
+    assert delivered.reminder_at == WED0505
+    assert delivered.outbox == ()
+    assert _reminders(delivered, THU0205) == []
+    assert _reminders(delivered, THU0505 - 1) == []
+    assert [message.text for message in _reminders(delivered, THU0505)] == [
+        R_WED0205.replace("(1 d)", "(2 d 3 h)")
+    ]
+
+
+@pytest.mark.parametrize("delivery", [Delivery.SENT, Delivery.LOGGED])
+def test_a_delivered_reminder_sets_reminder_at(delivery: Delivery) -> None:
+    reminder = Message(id=4, kind=Kind.REMINDER, key=None, text=R_WED0205, created_at=WED0205)
+    state = _state({MODEL: MODEL_OPEN}, (reminder, OTHER), next_id=5, at=WED0205)
+
+    delivered = record(state, 4, delivery, now=WED0205 + 30, zone=HELSINKI)
+
+    assert delivered == state.model_copy(update={"outbox": (OTHER,), "reminder_at": WED0205 + 30})
+
+
+def test_the_base_is_the_later_of_the_last_reminder_and_the_first_delivery() -> None:
+    # The last reminder went out before this alert opened: the base is the delivery of its
+    # "needs a look".
+    old = _state({MODEL: MODEL_OPEN}, at=WED0205 - 60).model_copy(
+        update={"reminder_at": T0205 - 86400 * 3}
+    )
+    # A later reminder is the base.
+    late = old.model_copy(update={"reminder_at": T0205 + 3600})
+
+    assert len(_reminders(old, WED0205)) == 1
+    assert _reminders(late, WED0205) == []
+    assert len(_reminders(late, WED0205 + 3600)) == 1
+
+
+def test_a_reminder_of_an_old_episode_does_not_make_a_new_alert_due_at_once() -> None:
+    # The last reminder went out 3 days before the "needs a look" of this alert was delivered at
+    # 02:05. The base is the delivery, so the check 60 s later puts no reminder into the outbox.
+    state = _state({MODEL: MODEL_OPEN}, at=T0205).model_copy(
+        update={"reminder_at": T0205 - 86400 * 3}
+    )
+
+    assert _reminders(state, T0205 + 60) == []
+    assert _reminders(state, WED0205 - 1) == []
+    assert [message.text for message in _reminders(state, WED0205)] == [R_WED0205]
+
+
+def test_the_base_is_the_first_delivery_among_the_open_alerts() -> None:
+    later = OPEN.model_copy(update={"delivered_at": WED0205 - 60, "told": True})
+    state = _state({MODEL: MODEL_OPEN, KEY: later}, at=WED0205 - 60)
+
+    reminders = _reminders(state, WED0205)
+
+    assert len(reminders) == 1
+    assert reminders[0].text.startswith("Unshelve reminder: 2 alerts still open.\n")
+
+
+def test_the_reminder_lists_the_open_and_closing_alerts_in_the_order_of_their_opening() -> None:
+    alerts = {
+        "web.down": Alert(
+            phase=Phase.CLOSING,
+            clear=1,
+            opened_at=T0905,
+            delivered_at=T0905,
+            problem="the web app takes no connection on port 3000",
+            fix="run docker compose ps",
+        ),
+        MODEL: MODEL_OPEN,
+        KEY: CLOSED,
+        BOT: Alert(phase=Phase.PENDING, seen=1, problem=BOT_PROBLEM, fix=BOT_FIX),
+    }
+    state = _state(alerts, at=WED0205 - 60)
+
+    reminders = _reminders(state, WED0205)
+
+    assert [message.text for message in reminders] == [
+        "Unshelve reminder: 2 alerts still open.\n"
+        "- Open since Tue 24 Nov 02:05 (1 d): the Claude API refuses the key "
+        "(401 authentication_error). Fix: put a working ANTHROPIC_API_KEY into .env, run docker "
+        "compose up -d --wait, then run docker compose exec worker unshelve llm check.\n"
+        "- Open since Tue 24 Nov 09:05 (17 h): the web app takes no connection on port 3000. "
+        "Fix: run docker compose ps."
+    ]
+
+
+def test_the_reminder_lists_an_open_alert_whose_needs_a_look_was_not_delivered() -> None:
+    # The "needs a look" of the web app (OTHER) failed, and it still waits. The reminder lists
+    # each open alert, also this one: the delivery of the model alert made the reminder due.
+    web = Alert(
+        phase=Phase.OPEN,
+        opened_at=T0904,
+        problem="the web app takes no connection on port 3000",
+        fix="run docker compose ps",
+    )
+    state = _state({MODEL: MODEL_OPEN, "web.down": web}, (OTHER,), at=WED0205 - 60)
+
+    outcome = _advance(state, {}, WED0205)
+
+    reminder = Message(
+        id=4,
+        kind=Kind.REMINDER,
+        key=None,
+        text="Unshelve reminder: 2 alerts still open.\n"
+        "- Open since Tue 24 Nov 02:05 (1 d): the Claude API refuses the key "
+        "(401 authentication_error). Fix: put a working ANTHROPIC_API_KEY into .env, run docker "
+        "compose up -d --wait, then run docker compose exec worker unshelve llm check.\n"
+        "- Open since Tue 24 Nov 09:04 (17 h 1 min): the web app takes no connection on port "
+        "3000. Fix: run docker compose ps.",
+        created_at=WED0205,
+    )
+    assert outcome.state == _checked(
+        state, WED0205, {MODEL: MODEL_OPEN, "web.down": web}, (OTHER, reminder), 5
+    )
+
+
+def test_no_reminder_while_no_open_alert_was_delivered() -> None:
+    alert = MODEL_OPEN.model_copy(update={"delivered_at": None, "told": False})
+
+    assert _reminders(_state({MODEL: alert}, at=THU0205), THU0205 + 60) == []
+    assert _reminders(_state({KEY: CLOSED}, at=THU0205), THU0205 + 60) == []
+
+
+def test_a_waiting_reminder_gets_the_newest_text_and_keeps_its_id_time_and_tries() -> None:
+    old = Message(
+        id=1,
+        kind=Kind.REMINDER,
+        key=None,
+        text="Unshelve reminder: old",
+        created_at=WED0205,
+        tries=2,
+    )
+    state = _state({MODEL: MODEL_OPEN}, (old,), at=WED0505 - 60)
+
+    outcome = _advance(state, {}, WED0505)
+
+    assert outcome.state.outbox == (
+        old.model_copy(update={"text": R_WED0205.replace("(1 d)", "(1 d 3 h)")}),
+    )
+    assert outcome.state.next_id == 4
+
+
+def test_a_waiting_reminder_is_dropped_when_the_last_alert_closes() -> None:
+    old = Message(id=1, kind=Kind.REMINDER, key=None, text=R_WED0205, created_at=WED0205)
+    closing = MODEL_OPEN.model_copy(update={"phase": Phase.CLOSING, "clear": 1})
+    state = _state({MODEL: closing}, (old,), at=WED0205)
+
+    outcome = _advance(state, {MODEL: MODEL_CLEAR}, WED0205 + 60)
+
+    assert [message.kind for message in outcome.state.outbox] == [Kind.FINE_AGAIN]
+    assert outcome.state.reminder_at is None
+
+
+def test_an_alert_with_no_opening_time_is_listed_as_open_since_now() -> None:
+    # A state file can hold such an alert. The check must not raise.
+    alert = MODEL_OPEN.model_copy(update={"opened_at": None})
+
+    reminders = _reminders(_state({MODEL: alert}, at=WED0205 - 60), WED0205)
+
+    assert reminders[0].text.splitlines()[1].startswith("- Open since 02:05 (0 s): ")
+
+
+def test_a_wake_check_enqueues_no_reminder_and_the_next_normal_check_does() -> None:
+    state = _state({MODEL: MODEL_OPEN}, at=WED0205 - 3600)
+
+    state, wake, outcome = _check(state, WED0205, {})
+    state, _, later = _check(state, WED0205 + 60, {})
+
+    assert wake is True
+    assert outcome.state.outbox == ()
+    assert _sent(later) == [(4, Kind.REMINDER, None)]
+    assert state.reminder_at == WED0205 + 60.2
