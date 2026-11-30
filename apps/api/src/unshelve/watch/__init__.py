@@ -16,6 +16,8 @@ The modules:
 - ``results``: the result of a rule for one check: a finding, a clear or an unknown.
 - ``messages``: the three forms of a message: "needs a look", "fine again" and the reminder.
 - ``state``: what the watcher remembers from one check to the next, in one JSON file.
+- ``rules``: what one check means for each part: a finding, a clear or an unknown. The notices
+  of the budget and of the dead jobs.
 - ``decide``: the state machine: when an alert opens and closes, which message waits for a send,
   and the wake check after a sleep of the computer.
 
