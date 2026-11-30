@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
 from tests.bot.support import OWNER_TELEGRAM_ID, PretendTelegram, offline_bot
+from tests.queue.test_worker_cancel import LIMIT, cancelled_in_time
 from unshelve.auth import store as auth
 from unshelve.config import Settings
 from unshelve.contracts.enums import JobKind
@@ -562,6 +563,31 @@ async def test_the_planner_goes_on_after_an_error(
 
     assert calls == 2
     assert "digest.plan_error" in [entry["event"] for entry in logs]
+
+
+async def test_a_cancel_that_a_library_turns_into_an_error_ends_the_planner(
+    services: Services, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The planner catches each error, as the worker loop does (tests/queue/test_worker_cancel.py).
+    inside = asyncio.Event()
+
+    async def turns_the_cancel_into_an_error(*_: object) -> None:
+        if inside.is_set():  # only the first round waits for the cancel
+            return
+        inside.set()
+        try:
+            await asyncio.Event().wait()  # until the cancel comes
+        except asyncio.CancelledError:
+            msg = "Explicit rollback() forbidden within a Transaction context."
+            raise RuntimeError(msg) from None
+
+    monkeypatch.setattr(weekly, "plan_digest", turns_the_cancel_into_an_error)
+    monkeypatch.setattr(weekly, "CHECK_EVERY", timedelta(milliseconds=10))
+    stop = asyncio.Event()
+    task = asyncio.create_task(weekly.plan_forever(services, stop))
+    await asyncio.wait_for(inside.wait(), timeout=LIMIT)
+
+    assert await cancelled_in_time(task, stop)
 
 
 async def test_the_worker_process_runs_the_jobs_and_the_planner(
