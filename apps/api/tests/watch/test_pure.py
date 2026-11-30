@@ -190,7 +190,7 @@ GRAPH: dict[str, set[str]] = {
     "messages": {"limits", "format"},
     "state": {"limits"},
     "rules": {"limits", "observations", "results", "format", "state"},
-    "decide": {"limits", "results", "messages", "state", "rules"},
+    "decide": {"limits", "observations", "results", "messages", "state", "hide", "rules"},
 }
 
 
