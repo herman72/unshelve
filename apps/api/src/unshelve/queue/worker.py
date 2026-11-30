@@ -31,6 +31,7 @@ from unshelve.contracts.jobs import ClaimedJob, JobContext, Permanent, Retry, Se
 from unshelve.queue import store
 from unshelve.queue.registry import HandlerSpec, Registry
 from unshelve.queue.store import LeaseLostError
+from unshelve.runtime import raise_if_cancelled
 
 log = structlog.get_logger()
 
@@ -95,6 +96,9 @@ class Worker:
             except Exception:
                 # For example: the database restarted. Stay alive and try again after a pause.
                 log.exception("worker.loop_error")
+            # But a cancel ends the loop: also a cancel that a library turned into the error
+            # above, or that the round lost (unshelve.runtime).
+            raise_if_cancelled()
             if not worked:
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(
