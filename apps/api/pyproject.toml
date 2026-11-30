@@ -90,6 +90,10 @@ asyncio_default_fixture_loop_scope = "session"
 asyncio_default_test_loop_scope = "session"
 # No test opens a connection to a different computer. The database is on this computer.
 addopts = "-ra --strict-markers --strict-config --allow-hosts=127.0.0.1,::1,localhost"
+# A test that runs longer than this, in seconds, prints the stack of each thread. The slowest
+# test takes about 15 s. The log of CI shows a line only when it ends: without the stacks, a hang
+# shows only the file before it. The job itself ends at its timeout-minutes (.github/workflows).
+faulthandler_timeout = 120
 markers = [
   "db: needs a running Postgres (make db)",
   "live: needs real credentials; never runs in CI",
