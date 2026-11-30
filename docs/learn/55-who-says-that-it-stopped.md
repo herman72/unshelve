@@ -1,6 +1,6 @@
 # 55. Who says that it stopped
 
-> Pull requests: [#155](https://github.com/herman72/unshelve/pull/155), [#158](https://github.com/herman72/unshelve/pull/158) for part 3, [#160](https://github.com/herman72/unshelve/pull/160) for part 4, and [#161](https://github.com/herman72/unshelve/pull/161) for part 5 · Issue: [#154](https://github.com/herman72/unshelve/issues/154) · Code: [`alive.py`](../../apps/api/src/unshelve/alive.py), [`queue/worker.py`](../../apps/api/src/unshelve/queue/worker.py), [`bot/runner.py`](../../apps/api/src/unshelve/bot/runner.py), the services `worker` and `bot` in [`deploy/compose.yaml`](../../deploy/compose.yaml), [`deploy/Dockerfile.api`](../../deploy/Dockerfile.api), [`watch/hide.py`](../../apps/api/src/unshelve/watch/hide.py), [`watch/limits.py`](../../apps/api/src/unshelve/watch/limits.py), [`watch/observations.py`](../../apps/api/src/unshelve/watch/observations.py), [`watch/format.py`](../../apps/api/src/unshelve/watch/format.py), [`watch/results.py`](../../apps/api/src/unshelve/watch/results.py), [`watch/messages.py`](../../apps/api/src/unshelve/watch/messages.py), [`watch/state.py`](../../apps/api/src/unshelve/watch/state.py), [`watch/decide.py`](../../apps/api/src/unshelve/watch/decide.py) · Tests: [`test_alive.py`](../../apps/api/tests/test_alive.py), [`queue/test_worker_alive.py`](../../apps/api/tests/queue/test_worker_alive.py), [`bot/test_bot_alive.py`](../../apps/api/tests/bot/test_bot_alive.py), [`deploy/test_alive_compose.py`](../../apps/api/tests/deploy/test_alive_compose.py), [`watch/test_hide.py`](../../apps/api/tests/watch/test_hide.py), [`watch/test_pure.py`](../../apps/api/tests/watch/test_pure.py), [`watch/test_format.py`](../../apps/api/tests/watch/test_format.py), [`watch/test_messages.py`](../../apps/api/tests/watch/test_messages.py), [`watch/test_state.py`](../../apps/api/tests/watch/test_state.py), [`watch/test_decide.py`](../../apps/api/tests/watch/test_decide.py), [`watch/test_trace.py`](../../apps/api/tests/watch/test_trace.py)
+> Pull requests: [#155](https://github.com/herman72/unshelve/pull/155), [#158](https://github.com/herman72/unshelve/pull/158) for part 3, [#160](https://github.com/herman72/unshelve/pull/160) for part 4, and [#161](https://github.com/herman72/unshelve/pull/161) for part 5 · Issue: [#154](https://github.com/herman72/unshelve/issues/154) · Code: [`alive.py`](../../apps/api/src/unshelve/alive.py), [`queue/worker.py`](../../apps/api/src/unshelve/queue/worker.py), [`bot/runner.py`](../../apps/api/src/unshelve/bot/runner.py), the services `worker` and `bot` in [`deploy/compose.yaml`](../../deploy/compose.yaml), [`deploy/Dockerfile.api`](../../deploy/Dockerfile.api), [`watch/hide.py`](../../apps/api/src/unshelve/watch/hide.py), [`watch/limits.py`](../../apps/api/src/unshelve/watch/limits.py), [`watch/observations.py`](../../apps/api/src/unshelve/watch/observations.py), [`watch/format.py`](../../apps/api/src/unshelve/watch/format.py), [`watch/results.py`](../../apps/api/src/unshelve/watch/results.py), [`watch/messages.py`](../../apps/api/src/unshelve/watch/messages.py), [`watch/state.py`](../../apps/api/src/unshelve/watch/state.py), [`watch/decide.py`](../../apps/api/src/unshelve/watch/decide.py), [`watch/rules.py`](../../apps/api/src/unshelve/watch/rules.py) · Tests: [`test_alive.py`](../../apps/api/tests/test_alive.py), [`queue/test_worker_alive.py`](../../apps/api/tests/queue/test_worker_alive.py), [`bot/test_bot_alive.py`](../../apps/api/tests/bot/test_bot_alive.py), [`deploy/test_alive_compose.py`](../../apps/api/tests/deploy/test_alive_compose.py), [`watch/test_hide.py`](../../apps/api/tests/watch/test_hide.py), [`watch/test_pure.py`](../../apps/api/tests/watch/test_pure.py), [`watch/test_format.py`](../../apps/api/tests/watch/test_format.py), [`watch/test_messages.py`](../../apps/api/tests/watch/test_messages.py), [`watch/test_state.py`](../../apps/api/tests/watch/test_state.py), [`watch/test_decide.py`](../../apps/api/tests/watch/test_decide.py), [`watch/test_trace.py`](../../apps/api/tests/watch/test_trace.py), [`watch/test_notices.py`](../../apps/api/tests/watch/test_notices.py), [`watch/test_timelines.py`](../../apps/api/tests/watch/test_timelines.py), [`watch/timeline.py`](../../apps/api/tests/watch/timeline.py)
 
 ## In one minute
 
@@ -430,6 +430,109 @@ In a test run, the first send of a "needs a look" failed at 09:05. A clear came 
 
 In a test run, the alert of `worker.silent` was open and told through the bot 111111111. Then the watcher started again with the bot 222222222. The first check after the start was a wake check. The worker was still silent, so the new bot got a new "needs a look" at the second normal check. Its id was 7, the next id of the state: an id is never used again.
 
+## 6. Once a day, once an hour, once in 24 h
+
+In this example, the daily budget of the model is used on Sun 25 Oct 2026. On this date, summer time ends in Helsinki: at 04:00 EEST (summer time, UTC+3), the clock goes back to 03:00 EET (winter time, UTC+2). So this date has 25 h.
+
+The budget of $1.00 is used at 00:28:40. A higher budget of $2.00 is in force at 00:40, and it is used too at 23:28:30. A check runs every 60 s from 00:20. The table comes from a real run of `check` in [`decide.py`](../../apps/api/src/unshelve/watch/decide.py). The tests `test_t3_the_dst_day_*` in `test_timelines.py` run the same day.
+
+In the table, `seen` counts the findings in a row. `last_day` is the local date of the last delivered notice.
+
+| Clock | The budget | Jobs that wait | `seen` | `last_day` | What goes out |
+|---|---|---|---|---|---|
+| Sun 00:28 EEST | $0.5000 of $1.00 | 0 | 0 | none | nothing |
+| 00:29 EEST | $1.0003 of $1.00 | 4 | 1 | none | nothing: this is the first finding |
+| 00:30 EEST | $1.0003 of $1.00 | 4 | 2 | 2026-10-25 | "Unshelve needs a look: the daily budget of $1.00 is used ($1.0003 today)." |
+| 00:40 EEST | $1.0003 of $2.00 | 4 | 0 | 2026-10-25 | nothing: a clear |
+| 23:29 EET | $2.0011 of $2.00 | 1 | 1 | 2026-10-25 | nothing |
+| 23:30 EET | $2.0011 of $2.00 | 1 | 2 | 2026-10-25 | nothing: this date already has a notice |
+| 23:59 EET | $2.0011 of $2.00 | 1 | 31 | 2026-10-25 | nothing |
+| Mon 00:00 EET | $2.0011 of $2.00 | 1 | 32 | 2026-10-26 | "Unshelve needs a look: the daily budget of $2.00 is used ($2.0011 today)." |
+
+From 00:30 EEST to 23:30 EET is exactly 86,400 s, but both times have the same local date. A gate of 24 h opens again at 23:30, so this date gets two notices. The gate of the budget counts local dates, not hours. So the second notice goes out at Mon 00:00, on the next date. The ledger (the record of each call of the model and its cost) also starts a new day at 00:00 local time.
+
+**A notice.** A *notice* is a message about a fact that a person wants to know, but not again and again. A notice uses the form "needs a look". It opens no alert, so it never gets a "fine again". The watcher has two notices:
+
+- `budget.used`: the daily budget of the model is used, and a job waits for the next day.
+- `dead.new`: more jobs failed for good since the last notice.
+
+A notice also needs two findings in a row (`OPEN_AFTER`). Then a *gate* decides if a new message waits. The gate counts deliveries, not findings:
+
+| Notice | The gate is open | The time in the state |
+|---|---|---|
+| `budget.used` | when the local date of `now` is not the date of the last delivery, in the zone of the budget (`UNSHELVE_TIMEZONE`) | `last_day`, such as `2026-10-25` |
+| `dead.new` | 3600 s (`DEAD_EVERY`) after the last delivery | `last_at` |
+
+While a notice waits for a send, each normal check with a finding gives it the newest text. This is also true for the first finding after a wake check, because that check sends the notice. So one notice never waits two times. A clear drops a budget notice that waits, because the budget is free again. A clear keeps a notice of dead jobs, because the jobs stay dead.
+
+**No dead job is lost.** In a test run, five jobs of `publish_feed` failed for good from 10:00:05 to 10:30:50. Before them, the totals of the dead jobs were 1 `enrich_item` and 2 `publish_feed`. The *baseline* is the set of totals that the last delivered notice covered. The first check that reads the database sets it to the totals of that time. A restart keeps it.
+
+| Clock | Dead jobs of `publish_feed` | The baseline | What goes out |
+|---|---|---|---|
+| 09:58 | 2 | 2: the first check sets it | nothing |
+| 10:02 | 5 | 5 after the delivery | "Unshelve needs a look: 3 jobs failed for good (publish_feed: 3)." |
+| 10:32 | 7 | 5 | nothing: the gate is closed until 11:02 |
+| 11:02 | 7 | 7 after the delivery | "Unshelve needs a look: 2 jobs failed for good (publish_feed: 2)." |
+
+The baseline moves only at the delivery of a notice. It moves to the totals that the message holds, not to the totals of a later check. So a job that the message does not count stays above the baseline. Each dead job is in one delivered notice, or it is still above the baseline.
+
+**The reminder.** A *reminder* lists the open and closing alerts again, 24 h (`REMIND_EVERY`) after a delivery. In a test, the alert of the model opened at Tue 02:05. The watcher delivered its "needs a look" at 02:05. At Wed 02:05, the reminder went into the outbox. Telegram was down for 3 h, so the watcher delivered the reminder at Wed 05:05. No reminder waited at Thu 05:04:59. The next one waited at Thu 05:05:00.
+
+The reminder counts from the later of two times:
+
+- the delivery of the last reminder (`reminder_at`);
+- the first delivery of a "needs a look" of the open or closing alerts.
+
+So two delivered reminders are at least 24 h apart, also when one of them waited for hours. A reminder that waits gets the newest text at each normal check. When no alert is open or closing, the watcher drops it.
+
+**The ping verdict.** The ping from outside (part 9) asks the watcher one question: can it tell a person about a problem? `ping_verdict` gives two reasons for "no":
+
+- *Untold*: an alert is open or closing, nobody got its "needs a look", and it opened more than 1800 s (`TELL_WITHIN`) ago. In log mode, nobody gets a message.
+- *Blind*: more than 1800 s passed after the later of the last normal check and `woke_at` (see below).
+
+In a test in log mode, the alert of the worker opened at 09:05:00. The ping at 09:35:00 was ok. The ping at 09:35:01 was not ok, and it named `worker.silent` as untold.
+
+A watcher that crashes in each second check makes only wake checks. A wake check opens no alert, so such a watcher cannot tell anybody about a problem. `woke_at` is the time of a wake check that starts a new count for the blind verdict. The first wake check after a normal check sets it. A normal check does not change it. The next wake checks right after a restart do not move it.
+
+In a test, the watcher crashed in each second check, and a wake check came every 70.4 s. The ping after the 27th wake check was the first blind one: 1830.4 s after the first wake check.
+
+After a sleep of 8 h, the watcher is not blind: the first check after the sleep is a wake check, and it moves `woke_at`. This is also true for a second sleep before a normal check, for example a wake check at 07:00 and a sleep until 09:00. Both sleeps come in the wait before a loop body with a check.
+
+The state holds no sign of a sleep inside a loop body, or of a sleep before a loop body with no check. After such a sleep, the ping can be blind until the next normal check. In a run, a wake check at 07:00 had a loop body that slept until 09:00. The pings at 09:00 and after the wake check at 09:01 were blind. The ping after the normal check at 09:02 was ok.
+
+A restart after a wake check also hides a sleep, because `restarted` sets `last_done_at` to None. In a run, a wake check came at 03:00, and then the watcher restarted. The ping after the first check at 09:00 was blind. The ping after the normal check at 09:01 was ok. The state cannot tell this case from a crash loop with slow restarts.
+
+The clock can go back, for example 1 h. Then the first wake check after the step moves `woke_at` to its own time. It also forgets the last normal check, which is now in the future. In a run without these two rules, the clock went back 1 h. Then the watcher crashed in each second check. It was blind 5391 s after the first wake check after the step, not 1801 s.
+
+**Two limits after a clock that went back.** The gates and the reminder count from the time of a delivery, on the clock before the step:
+
+- If the clock goes back over local midnight, the earlier date can get a second budget notice. The gate opens when the date of `now` is not the date of the last delivery. A gate that opens only for a later date would stay closed after a clock that was ahead, for example by one year. One extra notice is better than a gate that stays closed with no sign.
+- If the clock goes back, a notice of dead jobs and a reminder come late, by the size of the step. No dead job is lost: it stays above the baseline. The untold verdict of the ping also comes late. It counts from the opening of an alert, a time on the clock before the step.
+
+**A second guard for secrets.** `check` runs `hide_secrets` on each error text of the observation (part 3). Then it runs `hide_secrets` again on each text of the outbox. A rule can build a text from a field that is not an error text. In a test, a secret was the name of the kind of a dead job. The second run changed the notice to `1 job failed for good (<secret>: 1)`.
+
+The second run starts after the *prefix*, the first words of each message, such as "Unshelve needs a look: ". A secret can end with "Unshelve", such as `books4-Unshelve`. On the whole text, the start rule of step 2 (part 3) then changes the "Unshelve" of the prefix to `<secret>`. So the second run leaves the prefix as it is.
+
+**Can the tests fail?** We planted 62 mistakes in `decide.py`, `rules.py` and `limits.py`, one at a time. Eleven come from the plan of the work. Three examples:
+
+- The gate of the budget counts 24 h, not the local date: 7 tests fail, also 3 timelines of the budget.
+- A "needs a look" in the log counts as told: 4 tests fail. Two of them are the test in log mode above and the trace test. The trace test runs 500 random sequences of checks (see "What a senior engineer checks here").
+- `woke_at` moves at each wake check: 9 tests fail, also 4 tests of the crash loop.
+
+The first run found 60 of the 62 mistakes. It missed a `check` that evaluates with the memory from before `remember`. A new test finds this mistake now. The other mistake is an *equivalent mutant*: a planted mistake that does not change what the code does. Here, `at <= woke` in place of `at < woke` gives `woke_at` the same value.
+
+A second trace test calls `check` with dead jobs whose totals only grow. In the first run, it missed a baseline that follows the totals at each check. Now, after each step, it compares the baseline with the first baseline plus the counts of each delivered notice. It makes 500 traces in about 1.5 s.
+
+Two reviews planted more mistakes. With 8 of them, each test still passed. One example is a reminder that leaves out an open alert whose "needs a look" waits. New tests find each of the 8 mistakes now.
+
+A third review found a real error in a test run. The budget notice of Tue waited after two failed sends. Then the computer slept until Wed 07:00. At 07:01, the first normal check after the sleep sent the notice with the numbers of Tue: "$1.0021 today".
+
+The wake check set `seen` to 0. But a notice that waited got the newest text only from the second finding in a row. Now each finding at a normal check gives it the newest text, also the first finding after a wake check. So the notice of 07:01 says "$1.0042 today", the numbers of Wed.
+
+With 10 mistakes that the third review planted, each test still passed. One of the 10 is the fix of this error. Three new tests fail with the code before the fix. New tests find 6 of the other 9 mistakes now.
+
+The other 3 give the same output for each state that the watcher makes in this part. Two of them change how `check` uses the alerts. The rules of this part give no result for an alert.
+
 ## A choice that we made
 
 **How a process shows that it still works:**
@@ -481,7 +584,7 @@ The watcher checks every 60 s, so two checks are also a time of about 60 s. A co
 
   A second review found two more gaps. In the first gap, no test found a planted mistake: a wake check after the clock went back kept the later start of the grace. With this mistake, the grace of a wake check at 08:21:00 ended at 09:13:40, 52 min 40 s after the check, not 180 s after it. In the second gap, no test checked `finish` alone right after a restart. New tests find both gaps now.
 - **Is the state machine pure?** `test_pure.py` checks that `decide.py` imports no module that does I/O. It also checks that `decide.py` calls no clock. The trace test also makes each clock of the module `time` raise. A planted `now = time.monotonic()` in `is_wake` made 25 tests fail, also two tests of `test_pure.py`. A planted call of `time.monotonic()` that changes no result made 3 tests fail: the two tests of `test_pure.py` and the trace test.
-- **One trace test for all invariants.** An *invariant* is a rule that each step of each trace must keep. One property test makes 500 traces of 1 to 40 steps. The traces have sleeps, slow loop bodies, loop bodies with no check, restarts, failed sends and new audiences. At each step, the test checks 12 invariants against a small *reference model*: a simple copy of the rules in the test. A copy cannot find a design error that it shares with the code. So a second model reads the events of the trace, not the times of the state: a start, a restart, a sleep, a clock that went back and a slow loop body. Each of these events needs a wake check. With the second model alone, the trace test finds the planted `restarted` of the next item. The test takes about 8 s, and the whole file `test_trace.py` takes about 10 s. Alone, the test finds 28 of the 73 planted mistakes.
+- **One trace test for all invariants.** An *invariant* is a rule that each step of each trace must keep. One property test makes 500 traces of 1 to 40 steps. The traces have sleeps, slow loop bodies, loop bodies with no check, restarts, failed sends and new audiences. At each step, the test checks 16 invariants against a small *reference model*: a simple copy of the rules in the test. A copy cannot find a design error that it shares with the code. So a second model reads the events of the trace, not the times of the state. The events are a start, a restart, a sleep, a clock that went back and a slow loop body. Each of these events needs a wake check. With the second model alone, the trace test finds the planted `restarted` of the next item. The test takes about 12 s, and the whole file `test_trace.py` takes about 18 s. Alone, the test finds 38 of the 73 planted mistakes of part 5.
 - **Does a slow loop body make a wake check?** No. The gap counts from the end of the loop body. The planted gap from the start of the last check made the test with a body of 130 s fail. It also made the trace test fail.
 - **Can a loop body with no check hide the wake check after a start?** No. In a test, the watcher starts again, and its first loop body passes the time limit before its check. The next check is still a wake check, and the closing alert needs two new clears. The trace test makes such loop bodies too, also as the first step and right after a restart. A second test checks that the traces have them. A planted `restarted` that keeps `last_check_at` made 3 tests fail.
 
@@ -596,8 +699,15 @@ Without the two lines, the wake check keeps clear 1. So the clear at 07:01:20 is
 | At least once | A message can go out two times: after a stop between the send and the save, the first normal check sends it again |
 | Told | A person got the "needs a look": it was sent, not only written to the log |
 | Audience | Who gets the messages: one bot and one owner, or the log |
+| Notice | A "needs a look" about a fact that a person wants to know, but not again and again. It opens no alert and never gets a "fine again" |
+| Gate | The condition that lets a notice go out. For the budget, the local date of `now` is not the date of the last delivery. For dead jobs, 3600 s passed after the last delivery |
+| Baseline | The totals of the dead jobs that the last delivered notice covered. A job above it is new |
+| Reminder | A message that lists the open and closing alerts again, 24 h after the later of the last reminder and the first delivery |
+| Untold | An open or closing alert that opened more than 1800 s ago, and that no person got |
+| Blind | More than 1800 s passed after the last normal check and after `woke_at`. A blind watcher cannot open an alert |
+| Prefix | The first words of each message: "Unshelve needs a look: ", "Unshelve is fine again: " or "Unshelve reminder: " |
 | Invariant | A rule that each step of each trace must keep |
-| Equivalent mutant | A planted mistake that does not change what the code does. No test can find it |
+| Equivalent mutant | A planted mistake that does not change what the code does, for each state that the watcher makes. No test of this part can find it |
 
 ## To read more
 
