@@ -14,7 +14,7 @@ person sees the kind of a message in its first words:
     - Open since <local time> (<duration>): <problem>. Fix: <fix>.
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Final
 
 from unshelve.watch.format import duration, local_time
@@ -42,12 +42,21 @@ def fine_again(clause: str, proof: str, *, open_for: float, after: Sequence[str]
     return "\n".join([head, *after])
 
 
-def reminder(lines: Sequence[tuple[float, str, str]], *, now: float, zone: "ZoneInfo") -> str:
+def reminder(
+    lines: Sequence[tuple[float, str, str]],
+    *,
+    now: float,
+    zone: "ZoneInfo",
+    hide: Callable[[str], str] = lambda text: text,
+) -> str:
     """The reminder of the open alerts. ``lines`` holds (opened_at, problem, fix) of each alert.
 
     The alerts come in the order of their opening. If the text is longer than
     ``MESSAGE_CHARS`` UTF-16 code units, the last alerts are dropped, and a line says how many:
     "2 more alerts are open."
+
+    ``hide`` runs on the text before its length is measured, and the result is the text after
+    ``hide``. A hidden text can be longer: "http://a@web" becomes "http://<secret>@web".
     """
     items = [
         f"- Open since {local_time(at, now=now, zone=zone)} ({_since(now - at)}): {problem}. "
@@ -55,12 +64,14 @@ def reminder(lines: Sequence[tuple[float, str, str]], *, now: float, zone: "Zone
         for at, problem, fix in sorted(lines, key=lambda line: line[0])
     ]
     head = f"{REMINDER}{_alerts(len(items))} still open."
-    text = "\n".join([head, *items])
+    text = hide("\n".join([head, *items]))
     kept = len(items)
     while _length(text) > MESSAGE_CHARS and kept > 0:
         kept -= 1
         more = len(items) - kept
-        text = "\n".join([head, *items[:kept], f"{_alerts(more, 'more ')} {_are(more)} open."])
+        text = hide(
+            "\n".join([head, *items[:kept], f"{_alerts(more, 'more ')} {_are(more)} open."])
+        )
     return text
 
 
