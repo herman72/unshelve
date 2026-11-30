@@ -116,7 +116,7 @@ class WatchState(_Frozen):
     last_check_at: _Time | None = None  # the now of the last check
     last_done_at: _Time | None = None  # the end of the last loop body
     last_normal_at: _Time | None = None  # the now of the last check that was not a wake check
-    woke_at: _Time | None = None  # the first wake check after a normal check
+    woke_at: _Time | None = None  # the blind verdict counts from it (decide.prepare)
     memory: Memory = Memory()
     alerts: dict[str, Alert] = {}
     notices: dict[str, Notice] = {}

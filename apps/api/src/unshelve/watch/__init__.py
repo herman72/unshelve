@@ -20,7 +20,8 @@ The modules:
   of the budget and of the dead jobs.
 - ``decide``: the state machine: when an alert opens and closes, which message waits for a send,
   and the wake check after a sleep of the computer. It also says when a notice and the reminder
-  go out.
+  go out. ``check`` runs one whole check, and ``ping_verdict`` says what the ping from outside
+  may say.
 
 This file imports nothing.
 """

@@ -1,15 +1,21 @@
 """The state machine of the watcher: when an alert opens and closes, which message waits for a
 send, and when a notice and a reminder go out (docs/learn/55, parts 5 and 6).
 
-The loop of the watcher calls these functions at each check, in this order:
+The loop of the watcher calls ``check`` at each check. ``check`` runs these steps:
 
 1. ``prepare`` forgets the alerts of an old audience, and finds a wake check.
-2. ``advance`` moves each alert and each notice one step with the result of its rule, and it
-   plans the reminder. It puts each new message into the outbox, and ``Outcome.send`` holds the
-   outbox in the order of the ids.
-3. The loop tries to send each message of ``Outcome.send``, and ``record`` writes down each try.
-   The loop stops at the first FAILED: the other messages wait for the next check.
-4. ``finish`` writes down the end of the loop body.
+2. ``rules.remember`` keeps the facts that a rule needs from one check to the next.
+3. ``rules.evaluate`` gives one result for each key, from the observation with no secret.
+4. ``advance`` moves each alert and each notice one step with its result, and it plans the
+   reminder. It puts each new message into the outbox, and ``Outcome.send`` holds the outbox in
+   the order of the ids.
+5. ``hide_secrets`` runs again on each text of the outbox, after its prefix. The reminder is cut
+   after this run.
+
+Then the loop tries to send each message of ``Outcome.send``, and ``record`` writes down each
+try. The loop stops at the first FAILED: the other messages wait for the next check. ``finish``
+writes down the end of the loop body, and ``ping_verdict`` says if the ping from outside may say
+that the watcher works.
 
 An alert opens after ``OPEN_AFTER`` findings in a row, and it closes after ``CLOSE_AFTER`` clears
 in a row. An unknown between them does not break the row, and it changes nothing. A person gets
@@ -37,16 +43,19 @@ from datetime import datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
+from unshelve.watch.hide import Secrets, hide_secrets, scrub
 from unshelve.watch.limits import (
     CLOSE_AFTER,
     DEAD_EVERY,
     OPEN_AFTER,
     REMIND_EVERY,
+    TELL_WITHIN,
     WAKE_AFTER,
 )
-from unshelve.watch.messages import fine_again, needs_a_look, reminder
-from unshelve.watch.results import Clear, Finding, Result
-from unshelve.watch.rules import BUDGET_USED, DEAD_NEW, NOTICES
+from unshelve.watch.messages import PREFIXES, fine_again, needs_a_look, reminder
+from unshelve.watch.observations import Observation
+from unshelve.watch.results import Clear, Finding, Result, Unknown
+from unshelve.watch.rules import BUDGET_USED, DEAD_NEW, NOTICES, evaluate, remember
 from unshelve.watch.state import Alert, Kind, Message, Notice, Phase, WatchState
 
 if TYPE_CHECKING:
@@ -76,6 +85,110 @@ class Outcome:
     send: tuple[Outgoing, ...]
     # One log line for each alert that changed its phase, such as "worker.silent: pending -> open".
     changes: tuple[str, ...]
+    # "key: why" of each unknown result of a key that has an alert or a notice, for the log.
+    unknown: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class PingVerdict:
+    """What the ping from outside may say after a check. ``ok`` is False when an alert is untold
+    for longer than ``TELL_WITHIN``, or when the watcher is blind."""
+
+    ok: bool
+    # The keys of the open alerts that no person got for longer than TELL_WITHIN, sorted.
+    untold: tuple[str, ...]
+    # No normal check for longer than TELL_WITHIN: the watcher cannot open an alert.
+    blind: bool
+
+
+def check(
+    state: WatchState,
+    obs: Observation,
+    *,
+    now: float,
+    zone: "ZoneInfo",
+    audience: str,
+    secrets: Secrets,
+) -> Outcome:
+    """One check at ``now`` with the observation ``obs``: prepare, remember, evaluate on the
+    observation with no secret, advance, and then ``hide_secrets`` on each text of the outbox.
+
+    The second run of ``hide_secrets`` is a guard: a text that a rule builds from several fields
+    can hold a secret that no field holds alone. It runs on the part after the prefix of the
+    text (``messages.PREFIXES``), and the prefix stays. On the whole text, the rule of the cut
+    start would hide the prefix when a secret ends with "Unshelve", such as "books4-Unshelve".
+    A text with no prefix is hidden whole. A hidden text can be longer, so at a normal check the
+    reminder is rendered again with the same hide, and its cut measures the hidden text.
+    ``Outcome.unknown`` holds "key: why" of each unknown result of a key that has an alert or a
+    notice.
+    """
+
+    def hide(text: str) -> str:
+        for prefix in PREFIXES:
+            if text.startswith(prefix):
+                return prefix + hide_secrets(text[len(prefix) :], secrets, limit=None)
+        return hide_secrets(text, secrets, limit=None)
+
+    at = float(now)
+    prepared, wake = prepare(state, now=now, audience=audience)
+    memory = remember(prepared.memory, obs, now=now)
+    prepared = prepared.model_copy(update={"memory": memory})
+    results = evaluate(scrub(obs, secrets), memory, now=now, zone=zone)
+    outcome = advance(prepared, results, now=now, zone=zone, wake=wake)
+    lines = _lines(outcome.state.alerts, at)
+    outbox = tuple(
+        message.model_copy(
+            update={
+                "text": reminder(lines, now=at, zone=zone, hide=hide)
+                if message.kind == Kind.REMINDER and not wake
+                else hide(message.text)
+            }
+        )
+        for message in outcome.state.outbox
+    )
+    new = outcome.state.model_copy(update={"outbox": outbox})
+    unknown = tuple(
+        f"{key}: {result.why}"
+        for key, result in sorted(results.items())
+        if isinstance(result, Unknown) and (key in new.alerts or key in new.notices)
+    )
+    return Outcome(
+        state=new, send=() if wake else _send(new), changes=outcome.changes, unknown=unknown
+    )
+
+
+def ping_verdict(state: WatchState, *, now: float) -> PingVerdict:
+    """What the ping may say at ``now``.
+
+    - ``untold``: each alert that is open or closing, that no person got (``told`` is False),
+      and that opened more than ``TELL_WITHIN`` before ``now``. A "needs a look" in the log
+      tells nobody. A closed alert and a notice never count.
+    - ``blind``: more than ``TELL_WITHIN`` from the last normal check or from ``woke_at``, the
+      later of the two. A watcher that makes only wake checks cannot open an alert, for example
+      a watcher that crashes in each second check. A sleep in the wait before a loop body with a
+      check is not blind: if that check is a wake check, it moves ``woke_at``. This is also true
+      for a second sleep before a normal check, for example a wake check at 07:00, a sleep, and
+      a wake check at 09:00. The state holds no sign of a sleep inside a loop body. It also
+      holds no sign of a sleep before a loop body that passes its bound before the check. A
+      restart after a wake check also hides a sleep, because ``restarted`` sets
+      ``last_done_at`` to None. After such a sleep, the ping can be blind until the next normal
+      check.
+
+    A time that is None counts as no time. So an open alert with no time of its opening is
+    untold, and a state with neither time is blind.
+    """
+    untold = tuple(
+        sorted(
+            key
+            for key, alert in state.alerts.items()
+            if alert.phase in (Phase.OPEN, Phase.CLOSING)
+            and not alert.told
+            and (alert.opened_at is None or now - alert.opened_at > TELL_WITHIN)
+        )
+    )
+    times = [at for at in (state.last_normal_at, state.woke_at) if at is not None]
+    blind = not times or now - max(times) > TELL_WITHIN
+    return PingVerdict(ok=not untold and not blind, untold=untold, blind=blind)
 
 
 def is_wake(state: WatchState, now: float) -> bool:
@@ -135,7 +248,19 @@ def prepare(state: WatchState, *, now: float, audience: str) -> tuple[WatchState
     id and the four times. A state with no audience forgets nothing.
 
     At a wake check, ``memory.awake_since`` becomes ``now``: the rules count the age of a sign of
-    life from it. ``woke_at`` becomes ``now`` only at the first wake check after a normal check.
+    life from it. ``woke_at`` becomes ``now`` in three cases:
+
+    - the first wake check after a normal check;
+    - a wake check before ``woke_at``: the clock went back;
+    - a wake check more than ``WAKE_AFTER`` after the end of the last loop body of this process:
+      the computer slept again before a normal check. ``restarted`` sets ``last_done_at`` to
+      None, so a wake check right after a start does not take this case, and a watcher that
+      crashes in each second check keeps ``woke_at``. A slow loop body does not take it either:
+      the next check comes ``CHECK_EVERY`` after the end of the body.
+
+    A wake check before the last normal check forgets that check: ``last_normal_at`` becomes
+    None. So after the clock went back, a watcher that makes only wake checks is blind
+    ``TELL_WITHIN`` after its first wake check.
     """
     if state.audience is not None and state.audience != audience:
         state = state.model_copy(
@@ -145,10 +270,18 @@ def prepare(state: WatchState, *, now: float, audience: str) -> tuple[WatchState
     wake = is_wake(state, now)
     if wake:
         at = float(now)
-        normal, woke = state.last_normal_at, state.woke_at
-        first = woke is None or (normal is not None and normal >= woke)
+        normal, woke, done = state.last_normal_at, state.woke_at, state.last_done_at
+        first = (
+            woke is None
+            or (normal is not None and normal >= woke)
+            or at < woke
+            or (done is not None and at - done > WAKE_AFTER)
+        )
         memory = state.memory.model_copy(update={"awake_since": at})
-        state = state.model_copy(update={"memory": memory, "woke_at": at if first else woke})
+        update: dict[str, object] = {"memory": memory, "woke_at": at if first else woke}
+        if normal is not None and at < normal:
+            update["last_normal_at"] = None
+        state = state.model_copy(update=update)
     return state, wake
 
 
@@ -392,13 +525,7 @@ def _remind(
     look" of the open alerts. So two delivered reminders are at least 24 h apart, also when one
     waited for hours.
     """
-    listed = [
-        alerts[key] for key in sorted(alerts) if alerts[key].phase in (Phase.OPEN, Phase.CLOSING)
-    ]
-    lines = [
-        (now if alert.opened_at is None else alert.opened_at, alert.problem, alert.fix)
-        for alert in listed
-    ]
+    lines = _lines(alerts, now)
     if any(message.kind == Kind.REMINDER for message in outbox):
         if not lines:
             return [message for message in outbox if message.kind != Kind.REMINDER], next_id
@@ -407,7 +534,7 @@ def _remind(
             message.model_copy(update={"text": text}) if message.kind == Kind.REMINDER else message
             for message in outbox
         ], next_id
-    delivered = [alert.delivered_at for alert in listed if alert.delivered_at is not None]
+    delivered = [alert.delivered_at for alert in _listed(alerts) if alert.delivered_at is not None]
     if not delivered:
         return outbox, next_id
     base = min(delivered) if reminder_at is None else max(reminder_at, min(delivered))
@@ -416,6 +543,22 @@ def _remind(
     text = reminder(lines, now=now, zone=zone)
     message = Message(id=next_id, kind=Kind.REMINDER, key=None, text=text, created_at=now)
     return [*outbox, message], next_id + 1
+
+
+def _listed(alerts: Mapping[str, Alert]) -> list[Alert]:
+    """The open and closing alerts: the alerts of the reminder."""
+    return [
+        alerts[key] for key in sorted(alerts) if alerts[key].phase in (Phase.OPEN, Phase.CLOSING)
+    ]
+
+
+def _lines(alerts: Mapping[str, Alert], now: float) -> list[tuple[float, str, str]]:
+    """(opened_at, problem, fix) of each alert of the reminder. An alert with no time of its
+    opening is open since ``now``."""
+    return [
+        (now if alert.opened_at is None else alert.opened_at, alert.problem, alert.fix)
+        for alert in _listed(alerts)
+    ]
 
 
 def _wake(state: WatchState, now: float) -> Outcome:
