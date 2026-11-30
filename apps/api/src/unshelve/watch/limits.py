@@ -34,3 +34,10 @@ WAKE_AFTER: Final = 180.0
 OPEN_AFTER: Final = 2
 # The clears in a row that close an alert.
 CLOSE_AFTER: Final = 2
+
+# Notices and the reminder.
+# At most one notice about dead jobs in this time, from the delivery of the last one.
+DEAD_EVERY: Final = 3600.0
+# The reminder of the open alerts comes this long after the delivery of the last reminder, or
+# of the first "needs a look" of the open alerts.
+REMIND_EVERY: Final = 86400.0

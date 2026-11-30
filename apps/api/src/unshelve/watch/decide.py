@@ -1,11 +1,12 @@
-"""The state machine of the watcher: when an alert opens and closes, and which message waits for a
-send (docs/learn/55, part 5).
+"""The state machine of the watcher: when an alert opens and closes, which message waits for a
+send, and when a notice and a reminder go out (docs/learn/55, parts 5 and 6).
 
 The loop of the watcher calls these functions at each check, in this order:
 
 1. ``prepare`` forgets the alerts of an old audience, and finds a wake check.
-2. ``advance`` moves each alert one step with the result of its rule. It puts each new message
-   into the outbox, and ``Outcome.send`` holds the outbox in the order of the ids.
+2. ``advance`` moves each alert and each notice one step with the result of its rule, and it
+   plans the reminder. It puts each new message into the outbox, and ``Outcome.send`` holds the
+   outbox in the order of the ids.
 3. The loop tries to send each message of ``Outcome.send``, and ``record`` writes down each try.
    The loop stops at the first FAILED: the other messages wait for the next check.
 4. ``finish`` writes down the end of the loop body.
@@ -15,6 +16,12 @@ in a row. An unknown between them does not break the row, and it changes nothing
 one "needs a look" when an alert opens. The person gets one "fine again" when it closes, and only
 if the "needs a look" was delivered. If it was not delivered, the alert closes with no message.
 
+A notice (``rules.NOTICES``) uses the form "needs a look", but it opens no alert, and it never
+gets "fine again". It fires after ``OPEN_AFTER`` findings in a row, and only when its gate is
+open. The gates count deliveries: ``budget.used`` once for each local date, and ``dead.new`` once
+in ``DEAD_EVERY``. The reminder lists the open alerts ``REMIND_EVERY`` after the delivery of the
+last reminder, or of the first "needs a look" that the open alerts got.
+
 A wake check is the first check that runs after a start, a check after a sleep of the computer,
 and a check after the clock went back. A wake check ignores the results and sends nothing. It
 resets the rows of findings and clears, so the next normal checks must find the facts again.
@@ -23,15 +30,24 @@ Each function gets the time as an argument, in seconds since 1970 on the clock o
 ``time.time()``. No function reads a clock. Each time in a new state is a float.
 """
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
-from unshelve.watch.limits import CLOSE_AFTER, OPEN_AFTER, WAKE_AFTER
-from unshelve.watch.messages import fine_again, needs_a_look
+from unshelve.watch.limits import (
+    CLOSE_AFTER,
+    DEAD_EVERY,
+    OPEN_AFTER,
+    REMIND_EVERY,
+    WAKE_AFTER,
+)
+from unshelve.watch.messages import fine_again, needs_a_look, reminder
 from unshelve.watch.results import Clear, Finding, Result
-from unshelve.watch.state import Alert, Kind, Message, Phase, WatchState
+from unshelve.watch.rules import BUDGET_USED, DEAD_NEW, NOTICES
+from unshelve.watch.state import Alert, Kind, Message, Notice, Phase, WatchState
 
 if TYPE_CHECKING:
     from zoneinfo import ZoneInfo
@@ -139,9 +155,10 @@ def prepare(state: WatchState, *, now: float, audience: str) -> tuple[WatchState
 def advance(
     state: WatchState, results: Mapping[str, Result], *, now: float, zone: "ZoneInfo", wake: bool
 ) -> Outcome:
-    """Move each alert one step with its result, and set ``last_check_at``. At a normal check, also
-    set ``last_normal_at``. Each key of ``results`` is the key of an alert, and a key with no
-    result counts as unknown. The alerts do not use ``zone``: their texts have no local time.
+    """Move each alert and each notice one step with its result, plan the reminder, and set
+    ``last_check_at``. At a normal check, also set ``last_normal_at``. A key of ``rules.NOTICES``
+    is a notice, and each other key is an alert. A key with no result counts as unknown.
+    ``zone`` gives the local date of the budget and the local times of the reminder.
 
     At a wake check, ``advance`` ignores the results. A pending alert is deleted, a closing alert
     is open again with clear 0, a closed alert gets seen 0, and each notice gets seen 0. Nothing
@@ -151,12 +168,20 @@ def advance(
     if wake:
         return _wake(state, at)
     alerts = dict(state.alerts)
+    notices = dict(state.notices)
     outbox = list(state.outbox)
     next_id = state.next_id
     changes: list[str] = []
     for key in sorted(set(results) | set(alerts)):
-        before = alerts.get(key)
         result = results.get(key)
+        if key in NOTICES:
+            notice, outbox, next_id = _notice(
+                key, notices.get(key), result, at, zone, outbox, next_id
+            )
+            if notice is not None:
+                notices[key] = notice
+            continue
+        before = alerts.get(key)
         if isinstance(result, Finding):
             after, outbox, next_id = _found(key, before, result, at, outbox, next_id)
         elif isinstance(result, Clear):
@@ -168,9 +193,11 @@ def advance(
         else:
             alerts[key] = after
         changes += _change(key, before, after)
+    outbox, next_id = _remind(alerts, state.reminder_at, at, zone, outbox, next_id)
     new = state.model_copy(
         update={
             "alerts": alerts,
+            "notices": notices,
             "outbox": tuple(outbox),
             "next_id": next_id,
             "last_check_at": at,
@@ -190,8 +217,9 @@ def record(
     - SENT or LOGGED removes the message. After a "needs a look" of an alert, ``delivered_at`` is
       ``now``, if it is not set. After SENT, ``told`` is True too: a person got the message. After
       a "fine again", the closed alert is deleted, so the next finding starts a new alert.
-
-    The alerts do not use ``zone``.
+    - After a notice, its ``last_at`` is ``now`` and its ``last_day`` is the local date of ``now``
+      in ``zone``. After ``dead.new``, the baseline of the dead jobs is the totals that the notice
+      covered. After a reminder, ``reminder_at`` is ``now``.
     """
     message = _find(state.outbox, message_id)
     if message is None:
@@ -203,12 +231,24 @@ def record(
         )
         return state.model_copy(update={"outbox": outbox})
     outbox = tuple(item for item in state.outbox if item.id != message_id)
-    alerts = dict(state.alerts)
+    at = float(now)
     key = message.key
+    if message.kind == Kind.REMINDER:
+        return state.model_copy(update={"outbox": outbox, "reminder_at": at})
+    if key in NOTICES:
+        notice = state.notices.get(key, Notice())
+        notices = dict(state.notices)
+        notices[key] = notice.model_copy(update={"last_at": at, "last_day": _day(at, zone)})
+        update: dict[str, object] = {"outbox": outbox, "notices": notices}
+        if key == DEAD_NEW:
+            base = dict(message.facts)
+            update["memory"] = state.memory.model_copy(update={"dead_base": base})
+        return state.model_copy(update=update)
+    alerts = dict(state.alerts)
     alert = None if key is None else alerts.get(key)
     if key is not None and alert is not None:
         if message.kind == Kind.NEEDS_A_LOOK:
-            delivered_at = float(now) if alert.delivered_at is None else alert.delivered_at
+            delivered_at = at if alert.delivered_at is None else alert.delivered_at
             told = alert.told or delivery == Delivery.SENT
             alerts[key] = alert.model_copy(update={"delivered_at": delivered_at, "told": told})
         elif message.kind == Kind.FINE_AGAIN and alert.phase == Phase.CLOSED:
@@ -285,6 +325,99 @@ def _cleared(
     return closed, [*outbox, message], next_id + 1
 
 
+def _notice(
+    key: str,
+    notice: Notice | None,
+    result: Result | None,
+    now: float,
+    zone: "ZoneInfo",
+    outbox: list[Message],
+    next_id: int,
+) -> tuple[Notice | None, list[Message], int]:
+    """The notice and the outbox after a result.
+
+    - A finding adds 1 to ``seen``. If a message of the key waits, it gets the newest text and
+      facts, with its id, its time and its tries. This is also true at the first finding after
+      a wake check: the normal check sends the message that waits, so the message must say
+      what this check found. Else, from ``OPEN_AFTER`` findings in a row, and if the gate is
+      open, a new message waits. So a notice never waits two times.
+    - A clear sets ``seen`` to 0. A ``budget.used`` that waits is dropped: the budget is free
+      again. A ``dead.new`` that waits stays: the jobs stay dead.
+    - An unknown, or no result, changes nothing.
+    """
+    if isinstance(result, Finding):
+        before = Notice() if notice is None else notice
+        after = before.model_copy(update={"seen": before.seen + 1})
+        text = needs_a_look(result.problem, result.details, result.fix)
+        facts = dict(result.facts)
+        if any(message.key == key for message in outbox):
+            return after, _rendered(outbox, key, text, facts), next_id
+        if after.seen < OPEN_AFTER or not _open(key, before, now, zone):
+            return after, outbox, next_id
+        message = Message(
+            id=next_id, kind=Kind.NEEDS_A_LOOK, key=key, text=text, created_at=now, facts=facts
+        )
+        return after, [*outbox, message], next_id + 1
+    if isinstance(result, Clear) and notice is not None:
+        after = notice.model_copy(update={"seen": 0})
+        if key == BUDGET_USED:
+            return after, _without(outbox, key, Kind.NEEDS_A_LOOK), next_id
+        return after, outbox, next_id
+    return notice, outbox, next_id
+
+
+def _open(key: str, notice: Notice, now: float, zone: "ZoneInfo") -> bool:
+    """The gate of a notice. ``dead.new`` is open ``DEAD_EVERY`` after its last delivery.
+    ``budget.used`` is open when the local date of ``now`` is not the date of its last delivery:
+    a local date, not 24 h, because the day at the end of summer time has 25 h."""
+    if key == DEAD_NEW:
+        return notice.last_at is None or now - notice.last_at >= DEAD_EVERY
+    return notice.last_day != _day(now, zone)
+
+
+def _remind(
+    alerts: Mapping[str, Alert],
+    reminder_at: float | None,
+    now: float,
+    zone: "ZoneInfo",
+    outbox: list[Message],
+    next_id: int,
+) -> tuple[list[Message], int]:
+    """The outbox with the reminder of this check.
+
+    The reminder lists each open or closing alert, in the order of its opening, with its newest
+    texts. A reminder that waits gets the newest text at each normal check. When no alert is open
+    or closing, ``_remind`` drops it. A new reminder waits when none waits, and ``REMIND_EVERY``
+    has gone from the base: the later of ``reminder_at`` and the first delivery of a "needs a
+    look" of the open alerts. So two delivered reminders are at least 24 h apart, also when one
+    waited for hours.
+    """
+    listed = [
+        alerts[key] for key in sorted(alerts) if alerts[key].phase in (Phase.OPEN, Phase.CLOSING)
+    ]
+    lines = [
+        (now if alert.opened_at is None else alert.opened_at, alert.problem, alert.fix)
+        for alert in listed
+    ]
+    if any(message.kind == Kind.REMINDER for message in outbox):
+        if not lines:
+            return [message for message in outbox if message.kind != Kind.REMINDER], next_id
+        text = reminder(lines, now=now, zone=zone)
+        return [
+            message.model_copy(update={"text": text}) if message.kind == Kind.REMINDER else message
+            for message in outbox
+        ], next_id
+    delivered = [alert.delivered_at for alert in listed if alert.delivered_at is not None]
+    if not delivered:
+        return outbox, next_id
+    base = min(delivered) if reminder_at is None else max(reminder_at, min(delivered))
+    if now - base < REMIND_EVERY:
+        return outbox, next_id
+    text = reminder(lines, now=now, zone=zone)
+    message = Message(id=next_id, kind=Kind.REMINDER, key=None, text=text, created_at=now)
+    return [*outbox, message], next_id + 1
+
+
 def _wake(state: WatchState, now: float) -> Outcome:
     """The outcome of a wake check: it resets the rows, and it sends nothing."""
     alerts: dict[str, Alert] = {}
@@ -304,6 +437,13 @@ def _wake(state: WatchState, now: float) -> Outcome:
     notices = {key: notice.model_copy(update={"seen": 0}) for key, notice in state.notices.items()}
     new = state.model_copy(update={"alerts": alerts, "notices": notices, "last_check_at": now})
     return Outcome(state=new, send=(), changes=tuple(changes))
+
+
+def _day(at: float, zone: "ZoneInfo") -> str:
+    """The local date of ``at`` in ``zone``, such as "2026-11-24". The whole second: datetime
+    rounds to the nearest microsecond, and a time just before the local midnight would get the
+    next date."""
+    return datetime.fromtimestamp(math.floor(at), zone).date().isoformat()
 
 
 def _look(alert: Alert) -> str:
@@ -327,11 +467,14 @@ def _without(outbox: list[Message], key: str, kind: Kind) -> list[Message]:
     return [message for message in outbox if not (message.key == key and message.kind == kind)]
 
 
-def _rendered(outbox: list[Message], key: str, text: str) -> list[Message]:
-    """The outbox with the newest text in the "needs a look" of ``key`` that waits, if one waits.
-    The message keeps its id, its time and its tries."""
+def _rendered(
+    outbox: list[Message], key: str, text: str, facts: dict[str, int] | None = None
+) -> list[Message]:
+    """The outbox with the newest text in the "needs a look" of ``key`` that waits, if one waits,
+    and with the newest facts of a notice. The message keeps its id, its time and its tries."""
+    update: dict[str, object] = {"text": text} if facts is None else {"text": text, "facts": facts}
     return [
-        message.model_copy(update={"text": text})
+        message.model_copy(update=update)
         if message.key == key and message.kind == Kind.NEEDS_A_LOOK
         else message
         for message in outbox
