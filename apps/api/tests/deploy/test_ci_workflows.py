@@ -262,3 +262,22 @@ def test_each_action_is_pinned_to_one_commit() -> None:
         for repository, refs in pins.items()
         if len(refs) != 1 or not re.fullmatch(r"[0-9a-f]{40} # v\d+\.\d+\.\d+", next(iter(refs)))
     } == {}
+
+
+def test_each_job_has_a_time_limit() -> None:
+    # Without timeout-minutes, GitHub ends a job only after 6 hours: a hung test of run 46307548143
+    # held its runner that long. A job that calls a workflow has no limit of its own; the jobs of
+    # the called workflow have theirs.
+    limits = {
+        f"{name}/{job_name}": job.get("timeout-minutes")
+        for name in ("main", *GROUPS)
+        for job_name, job in _workflow(name)["jobs"].items()
+        if "uses" not in job
+    }
+
+    assert len(limits) == 7
+    assert {
+        job: limit
+        for job, limit in limits.items()
+        if not isinstance(limit, int) or not 1 <= limit <= 30
+    } == {}
