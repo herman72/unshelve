@@ -23,7 +23,9 @@ from unshelve.watch.decide import (
     restarted,
 )
 from unshelve.watch.limits import CHECK_EVERY, CLOSE_AFTER, OPEN_AFTER, WAKE_AFTER
+from unshelve.watch.observations import DatabaseView, DeadJobs, Liveness, Observation, Queue
 from unshelve.watch.results import Clear, Finding, Result, Unknown
+from unshelve.watch.rules import evaluate, remember
 from unshelve.watch.state import (
     Alert,
     Kind,
@@ -1455,3 +1457,70 @@ def test_a_start_with_a_new_bot_sends_a_new_needs_a_look_at_the_second_normal_ch
         (False, Phase.OPEN, [(7, Kind.NEEDS_A_LOOK, KEY)]),
     ]
     assert state.audience == NEW_BOT
+
+
+# --- D11: the baseline of the dead jobs ---------------------------------------------------
+
+DEAD = "dead.new"
+# The dead jobs that the first check of the watcher sees (T5).
+OLD_DEAD = (("enrich_item", 1), ("publish_feed", 2))
+
+
+def _seen(now: float, totals: tuple[tuple[str, int], ...]) -> Observation:
+    """What a check at ``now`` sees: the worker and the bot marked 5 s ago, and these totals of
+    the dead jobs."""
+    alive = Liveness(mtime=now - 5.0)
+    return Observation(
+        worker=alive,
+        bot=alive,
+        database=DatabaseView(
+            queue=Queue(ready=0, oldest_ready_at=None, newest_attempt_end_at=None),
+            dead=DeadJobs(totals=totals),
+        ),
+    )
+
+
+def _steps(
+    state: WatchState, obs: Observation, now: float, *, wake: bool = False
+) -> tuple[WatchState, Outcome]:
+    """The steps of one check with the rules: remember, evaluate and advance."""
+    memory = remember(state.memory, obs, now=now)
+    state = state.model_copy(update={"memory": memory})
+    results = evaluate(obs, memory, now=now, zone=HELSINKI)
+    outcome = advance(state, results, now=now, zone=HELSINKI, wake=wake)
+    return outcome.state, outcome
+
+
+def test_the_first_view_of_the_database_sets_the_baseline_and_sends_nothing() -> None:
+    state = _state({})
+
+    after, outcome = _steps(state, _seen(T0905, OLD_DEAD), T0905)
+
+    assert outcome.send == ()
+    assert after == _checked(state, T0905, {}, (), 4).model_copy(
+        update={"memory": state.memory.model_copy(update={"dead_base": dict(OLD_DEAD)})}
+    )
+
+
+def test_the_first_view_at_the_wake_check_of_a_start_sets_the_baseline() -> None:
+    prepared, wake = prepare(restarted(WatchState()), now=T0904, audience=AUDIENCE)
+
+    after, outcome = _steps(prepared, _seen(T0904, OLD_DEAD), T0904, wake=wake)
+
+    assert wake is True
+    assert outcome.send == ()
+    assert after.memory.dead_base == {"enrich_item": 1, "publish_feed": 2}
+
+
+def test_old_dead_jobs_never_give_a_message() -> None:
+    state = _state({})
+    sent: list[Outgoing] = []
+
+    for minute in range(10):
+        state, outcome = _steps(state, _seen(T0905 + 60 * minute, OLD_DEAD), T0905 + 60 * minute)
+        sent += outcome.send
+
+    assert sent == []
+    assert state.outbox == ()
+    assert state.memory.dead_base == {"enrich_item": 1, "publish_feed": 2}
+    assert DEAD not in state.notices

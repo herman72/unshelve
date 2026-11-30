@@ -166,6 +166,7 @@ PURE = {
     "format.py",
     "results.py",
     "messages.py",
+    "rules.py",
     "decide.py",
 }
 
@@ -188,6 +189,7 @@ GRAPH: dict[str, set[str]] = {
     "results": set(),
     "messages": {"limits", "format"},
     "state": {"limits"},
+    "rules": {"limits", "observations", "results", "format", "state"},
     "decide": {"limits", "results", "messages", "state"},
 }
 
