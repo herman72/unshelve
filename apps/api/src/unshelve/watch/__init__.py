@@ -19,7 +19,8 @@ The modules:
 - ``rules``: what one check means for each part: a finding, a clear or an unknown. The notices
   of the budget and of the dead jobs.
 - ``decide``: the state machine: when an alert opens and closes, which message waits for a send,
-  and the wake check after a sleep of the computer.
+  and the wake check after a sleep of the computer. It also says when a notice and the reminder
+  go out.
 
 This file imports nothing.
 """
