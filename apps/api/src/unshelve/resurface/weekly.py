@@ -42,6 +42,7 @@ from unshelve.db.models import Digest, Event, Item
 from unshelve.queue import store as queue
 from unshelve.queue.worker import Worker
 from unshelve.resurface import plan, stale
+from unshelve.runtime import raise_if_cancelled
 
 log = structlog.get_logger()
 
@@ -131,6 +132,8 @@ async def plan_forever(services: Services, stop: asyncio.Event) -> None:
         except Exception:
             # For example: the database restarted. The next minute tries again.
             log.exception("digest.plan_error")
+        # But a cancel ends the loop, also one that a library turned into an error above.
+        raise_if_cancelled()
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(stop.wait(), timeout=CHECK_EVERY.total_seconds())
 
