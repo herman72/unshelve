@@ -25,6 +25,8 @@ The invariants (the spec of m6-7c, section 4.9):
 - I8: at most one message waits for each key, and at most one reminder waits.
 - I9: an F needs an N that was delivered in the same episode of the alert.
 - I10: the same trace gives the same outputs, and no clock is read.
+- I11: after each step, ``ping_verdict`` gives the verdict of a reference model of the trace,
+  for ``untold`` and for ``blind``, also at the edges of TELL_WITHIN.
 - I12: ``loads(dumps(state)) == state`` for each state, and each value has the exact type of its
   field, such as a float for a time.
 - I13: after a change of the audience, no F goes to the new audience for an N that went to the
@@ -37,15 +39,23 @@ The invariants (the spec of m6-7c, section 4.9):
 I4, I5 and I6 count the deliveries for each audience, and for each run of the clock with no
 step back: a clock that goes back can open a gate again. A gate counts from the time of a
 delivery, so the first check after such a step sees a delivery in its future.
+
+A second test drives ``check`` with dead jobs whose totals only grow. Each dead job after the
+baseline is in exactly one delivered notice, or it is still above the baseline (I6). No text
+holds a secret (I14), each text has at most MESSAGE_CHARS UTF-16 code units, and each time of
+each state stays in [0, LAST_TIME). Some secrets end with the first 8 or more characters of a
+prefix, such as "ab-Unshelve", and each text still starts with its prefix (I16).
 """
 
 import math
+import re
 import tempfile
 import time
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from decimal import Decimal
 from itertools import pairwise
 from pathlib import Path
 from unittest import mock
@@ -55,9 +65,30 @@ from hypothesis import Phase as HypothesisPhase
 from hypothesis import find, given, settings
 from hypothesis import strategies as st
 
-from unshelve.watch.decide import Delivery, Outcome, advance, finish, prepare, record, restarted
-from unshelve.watch.limits import LAST_TIME
+from unshelve.watch.decide import (
+    Delivery,
+    Outcome,
+    PingVerdict,
+    advance,
+    check,
+    finish,
+    is_wake,
+    ping_verdict,
+    prepare,
+    record,
+    restarted,
+)
+from unshelve.watch.hide import Secrets
+from unshelve.watch.limits import LAST_TIME, MESSAGE_CHARS
 from unshelve.watch.messages import FINE_AGAIN, NEEDS_A_LOOK, REMINDER
+from unshelve.watch.observations import (
+    Budget,
+    DatabaseView,
+    DeadJobs,
+    Liveness,
+    Observation,
+    Queue,
+)
 from unshelve.watch.results import Clear, Finding, Result, Unknown
 from unshelve.watch.state import (
     Alert,
@@ -84,6 +115,8 @@ KEYS = (*ALERTS, *NOTICES)
 # the dead jobs to the next (I4, I6).
 REMIND_GAP = 86400.0
 DEAD_GAP = 3600.0
+# An open alert that nobody got, or no normal check, for longer than this fails the ping (I11).
+TELL_GAP = 1800.0
 # A new bot, a new owner of the same bot, and log mode are each a new audience.
 AUDIENCES = ("telegram:1:2", "telegram:1:5", "telegram:3:2", "log")
 # A normal time (Tue 24 Nov 2026 02:00), 23:58 (Mon 23 Nov 2026), and the end of summer time
@@ -218,6 +251,78 @@ class _Key:
     told: bool = False
 
 
+@dataclass
+class _Ping:
+    """The reference model of the ping verdict (I11). It reads the events of the trace: the
+    kind and the time of each check, a sleep of the process before a check, the messages that a
+    check puts into the outbox or drops, and the deliveries. It does not read the alerts of the
+    state."""
+
+    # Each alert of this audience with an N in the outbox or delivered, and no delivered F:
+    # the time of the check that put its N into the outbox.
+    opened: dict[str, float] = field(default_factory=dict[str, float])
+    told: set[str] = field(default_factory=set[str])  # a person got the N: it was SENT
+    closed: set[str] = field(default_factory=set[str])  # an F waits
+    normal: float | None = None  # the last normal check
+    # The first wake check after the last normal check, or the last wake check after a sleep of
+    # this process.
+    woke: float | None = None
+    # A normal check came after the last wake check. A normal check at the time of a wake check
+    # counts as after it too: the state holds the times of the checks, not their order.
+    after_wake: bool = False
+
+    def check(self, now: float, *, wake: bool, slept: bool) -> None:
+        """A check at ``now``. ``slept``: more than 180 s passed after the end of the last loop
+        body of this process. A restart starts a new process, so a crash loop never sleeps.
+
+        ``slept`` is the rule of the code (4.1 step 2 of the spec) on the times of the trace, so
+        the model has the limit of that rule. A sleep inside a loop body (``Step.body``) is no
+        sleep here, as in the code: the state holds no sign of it (see ``ping_verdict``).
+        """
+        if not wake:
+            self.normal, self.after_wake = now, True
+            return
+        if self.woke is None or self.after_wake or now < self.woke or slept:
+            self.woke = now
+        if self.normal is not None and now < self.normal:
+            self.normal = None  # the clock went back behind the last normal check
+        self.after_wake = self.normal == now
+
+    def forget(self) -> None:
+        """A new audience: the alerts of the old one are gone."""
+        self.opened.clear()
+        self.told.clear()
+        self.closed.clear()
+
+    def end(self, key: str) -> None:
+        self.opened.pop(key, None)
+        self.told.discard(key)
+        self.closed.discard(key)
+
+    def verdict(self, now: float) -> PingVerdict:
+        untold = tuple(
+            sorted(
+                key
+                for key, at in self.opened.items()
+                if key not in self.told and key not in self.closed and now - at > TELL_GAP
+            )
+        )
+        times = [at for at in (self.normal, self.woke) if at is not None]
+        blind = not times or now - max(times) > TELL_GAP
+        return PingVerdict(ok=not untold and not blind, untold=untold, blind=blind)
+
+    def points(self, done_at: float) -> list[float]:
+        """The times of the pings to compare: the end of the loop body, and each edge."""
+        edges = [done_at, *self.opened.values(), self.normal, self.woke]
+        return [at + gap for at in edges if at is not None for gap in (0.0, TELL_GAP, TELL_GAP + 1)]
+
+
+def _ping(state: WatchState, model: _Ping, done_at: float) -> None:
+    """I11: the verdict of the code equals the verdict of the model."""
+    for at in model.points(done_at):
+        assert ping_verdict(state, now=at) == model.verdict(at), "I11"
+
+
 @contextmanager
 def _no_clock() -> Generator[None]:
     """Each clock of the module time raises (I10)."""
@@ -320,9 +425,11 @@ def _run(
     budget_days: dict[tuple[int, int], set[date]] = {}
     dead_at: dict[tuple[int, int], float] = {}
     model: dict[tuple[int, str], _Key] = {}
+    ping = _Ping()
     enqueued: dict[int, int] = {}  # the epoch of each message, by its id
     done_at: float | None = None  # the end of the last loop body, also of a body with no check
     checked_at: float | None = None  # the last check since the start or the last restart
+    ran = False  # a loop body ended since the start or the last restart: one process
     # The events of the second model (see WAKE_GAP).
     fresh = True  # no check since the start or the last restart
     slow = False  # the last loop body had a check, and it took more than 180 s
@@ -332,6 +439,7 @@ def _run(
             state = _good(restarted(load(folder / "state.json")))
             checked_at = None
             fresh = True
+            ran = False
         if step.audience is not None:
             audience = step.audience
         now = start if done_at is None else done_at + step.dt
@@ -343,8 +451,10 @@ def _run(
             done_at = now + BOUND + step.body
             state = _good(finish(state, now=done_at))
             state = _good(loads(dumps(state)))
+            _ping(state, ping, done_at)
             outputs.append(state)
             slow = False
+            ran = True
             continue
         wake = (
             checked_at is None
@@ -358,6 +468,7 @@ def _run(
         if audience != checked_for:
             checked_for = audience
             epoch += 1
+            ping.forget()
         # The second model: no check since the start or the last restart, a slow last check, or
         # a sleep or a clock that went back since the end of the last loop body.
         must = fresh or slow or not 0.0 <= step.dt <= WAKE_GAP
@@ -369,6 +480,20 @@ def _run(
         outcome = advance(prepared, step.results, now=now, zone=HELSINKI, wake=flag)
         state = _good(outcome.state)
         new = [message for message in state.outbox if message.id >= prepared.next_id]
+        ping.check(now, wake=wake, slept=ran and done_at is not None and now - done_at > WAKE_GAP)
+        kept = {message.id for message in state.outbox}
+        for message in prepared.outbox:
+            if message.id not in kept and message.key in ALERTS:
+                if message.kind is Kind.NEEDS_A_LOOK:
+                    ping.end(message.key)  # a cancel: the alert is deleted
+                else:
+                    ping.closed.discard(message.key)  # a reopen before "fine again"
+        for message in new:
+            if message.key in ALERTS and message.kind is Kind.NEEDS_A_LOOK:
+                ping.end(message.key)
+                ping.opened[message.key] = now
+            elif message.key in ALERTS and message.kind is Kind.FINE_AGAIN:
+                ping.closed.add(message.key)
 
         if wake:
             assert outcome.send == (), "I3: a wake check sends nothing"
@@ -437,17 +562,21 @@ def _run(
             if message.kind == Kind.NEEDS_A_LOOK:
                 assert row.delivered[-1:] in ([], [Kind.FINE_AGAIN]), "I1"
                 row.told = True
+                if delivery is Delivery.SENT:
+                    ping.told.add(message.key)
             else:
                 assert row.delivered[-1:] == [Kind.NEEDS_A_LOOK], "I1"
                 assert row.told, "I9"
                 row.told = False
                 row.last = None  # the alert is deleted: the next finding starts a new alert
+                ping.end(message.key)
             row.delivered.append(message.kind)
 
         state = _good(finish(state, now=now + step.body))
         state = _good(loads(dumps(state)))
         checked_at, done_at = now, now + step.body
-        fresh, slow = False, step.body > WAKE_GAP
+        _ping(state, ping, done_at)
+        fresh, slow, ran = False, step.body > WAKE_GAP, True
         outputs.append((flag, outcome))
     return outputs
 
@@ -494,6 +623,12 @@ _EDGES = st.sampled_from([0.0, math.nextafter(LAST_TIME, 0.0)])
 _NOWS = _EDGES | _TIMES
 _SOME_TIMES = st.none() | _EDGES | _TIMES
 _TEXTS = st.text(max_size=20)
+# A long problem of an alert, with an address that has a user part. hide_secrets makes each
+# address 7 characters longer: "http://a@web" becomes "http://<secret>@web".
+_LONG_TEXTS = st.integers(0, 140).map(lambda n: "errors at http://a@web:3000 " * n)
+# A text with the secret in it. Check hides it in each message that waits, and in an alert that
+# a reminder lists. VALUE comes later in this file, so the strategy reads it at the draw.
+_SECRET_TEXTS = st.deferred(lambda: st.builds(_inside, _TEXTS, _TEXTS))
 _KEYS = st.sampled_from(ALERTS)
 _COUNTS = st.dictionaries(st.sampled_from(["enrich_item", "publish_feed"]), st.integers(0, 9))
 _STATES = st.builds(
@@ -519,8 +654,8 @@ _STATES = st.builds(
             opened_at=_SOME_TIMES,
             delivered_at=_SOME_TIMES,
             told=st.booleans(),
-            problem=_TEXTS,
-            fix=_TEXTS,
+            problem=_TEXTS | _LONG_TEXTS | _SECRET_TEXTS,
+            fix=_TEXTS | _SECRET_TEXTS,
             details=st.lists(_TEXTS, max_size=2).map(tuple),
             after=st.lists(_TEXTS, max_size=2).map(tuple),
         ),
@@ -541,7 +676,7 @@ _STATES = st.builds(
             id=st.integers(0, 5),
             kind=st.sampled_from(Kind),
             key=st.none() | st.sampled_from(KEYS),
-            text=_TEXTS,
+            text=_TEXTS | _SECRET_TEXTS,
             created_at=_NOWS,
             tries=st.integers(0, 3),
             facts=_COUNTS,
@@ -588,3 +723,312 @@ def test_each_time_of_a_new_state_stays_in_the_bound(
     # A loop body that passes its bound before the check calls only finish.
     _exact(finish(state, now=done_at))
     _exact(finish(restarted(state), now=done_at))
+
+
+# --- Through check: dead jobs, secrets, the length of a text, and the bound ----------------
+
+# The kinds of the jobs of the queue (contracts/enums.py, JobKind).
+JOB_KINDS = (
+    "collect_batch",
+    "embed_item",
+    "enrich_item",
+    "fetch_item",
+    "ingest_album",
+    "ingest_capture",
+    "publish_feed",
+    "score_item",
+    "send_digest",
+    "stale_sweep",
+)
+# A made-up secret of 40 characters. Each part of 8 characters of it is "Q7Q7Q7Q7" or
+# "7Q7Q7Q7Q".
+VALUE = "Q7" * 20
+SECRETS = Secrets((VALUE,))
+PARTS = ("Q7Q7Q7Q7", "7Q7Q7Q7Q")
+
+
+def _ends_like_a_prefix(head: str, part: str) -> str:
+    """A made-up secret that ends with ``part``, the first characters of a prefix."""
+    return head + part
+
+
+# A made-up secret that ends with the first 8 or more characters of a prefix, such as
+# "ab-Unshelve" or "4Unshelve needs a". On the whole text of a message, the rule of the cut start
+# would hide that end of the secret at the start: the prefix.
+_PREFIX_ENDS = st.builds(
+    _ends_like_a_prefix,
+    st.text("ab4-", min_size=1, max_size=6),
+    st.sampled_from([NEEDS_A_LOOK, FINE_AGAIN, REMINDER]).flatmap(
+        lambda prefix: st.integers(8, len(prefix)).map(lambda size: prefix[:size])
+    ),
+)
+# The secrets of a test through check: VALUE alone, or VALUE and a secret that ends like a prefix.
+_SECRETS = st.one_of(st.just(SECRETS), _PREFIX_ENDS.map(lambda end: Secrets((VALUE, end))))
+# The first line of a notice of the dead jobs: its count and its list of kinds.
+DEAD_LINE = re.compile(r"Unshelve needs a look: (\d+) jobs? failed for good \((.+)\)\.")
+
+
+def _units(text: str) -> int:
+    """The length of ``text`` in UTF-16 code units: an emoji counts 2."""
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def _counts(text: str) -> dict[str, int]:
+    """The count of each kind in the text of a delivered notice of the dead jobs."""
+    found = DEAD_LINE.fullmatch(text.splitlines()[0])
+    assert found is not None, text
+    counts = {
+        kind: int(count)
+        for kind, _, count in (part.rpartition(": ") for part in found[2].split(", "))
+    }
+    assert sum(counts.values()) == int(found[1])
+    assert all(count > 0 for count in counts.values())
+    return counts
+
+
+def _nonzero(totals: dict[str, int]) -> dict[str, int]:
+    """The totals without the kinds with no dead job."""
+    return {kind: count for kind, count in totals.items() if count}
+
+
+def _inside(head: str, tail: str) -> str:
+    """The secret between two texts, cut to 300 characters."""
+    return (head + VALUE + tail)[:300]
+
+
+def _head_of_secret(head: str, size: int) -> str:
+    """A text that ends with the first ``size`` characters of the secret."""
+    return head + VALUE[:size]
+
+
+def _tail_of_secret(size: int, tail: str) -> str:
+    """A text that starts with the last ``size`` characters of the secret."""
+    return VALUE[-size:] + tail
+
+
+# An error text of a dead job, at most 300 characters as the query gives it: a plain text,
+# the secret, or a part of it at an end (the worker cuts a long error).
+_ERRORS = st.one_of(
+    st.none(),
+    st.just("cannot run git: [Errno 2] No such file or directory: 'git'"),
+    st.text(max_size=300),
+    st.builds(_inside, st.text("ab ", max_size=260), st.text("ab ", max_size=40)),
+    st.builds(_head_of_secret, st.text("ab ", max_size=260), st.integers(8, 39)),
+    st.builds(_tail_of_secret, st.integers(8, 39), st.text("ab ", max_size=260)),
+)
+_MONEY = st.decimals(min_value=0, max_value=Decimal("999999.999999"), places=6)
+
+
+def _used(limit: Decimal, more: Decimal, waiting: int) -> Budget:
+    """A budget of ``limit`` dollars with ``more`` dollars above it spent."""
+    return Budget(spent_usd=limit + more, budget_usd=limit, waiting=waiting)
+
+
+# Any budget, and a budget that is used: the spent money is at the limit or above it, and jobs
+# wait for the next day.
+_BUDGETS = st.one_of(
+    st.none(),
+    st.builds(Budget, spent_usd=_MONEY, budget_usd=_MONEY, waiting=st.integers(0, 10**6)),
+    st.builds(
+        _used,
+        st.decimals(min_value=0, max_value=999, places=2),
+        st.sampled_from([Decimal(0), Decimal("0.000001"), Decimal("0.0021")]),
+        st.integers(1, 5),
+    ),
+)
+
+
+@dataclass(frozen=True)
+class Look:
+    """One loop body with check."""
+
+    dt: float  # from the end of the last loop body to this check
+    deaths: tuple[str, ...]  # the kinds of the jobs that failed for good since the last check
+    down: bool  # the check cannot read the database
+    money: Budget | None
+    error: str | None
+    deliveries: tuple[Delivery, ...]  # the two notices and the reminder
+    restart: bool
+    audience: str | None
+
+
+LOOKS = st.builds(
+    Look,
+    dt=_rarely(
+        st.just(60.0),
+        st.one_of(
+            st.sampled_from([3540.0, 3600.0, 86400.0]),
+            st.floats(181.0, 20000.0),
+            st.floats(-3600.0, -61.0),
+        ),
+        one_in=6,
+    ),
+    deaths=_rarely(st.just(()), st.lists(st.sampled_from(JOB_KINDS), max_size=4).map(tuple), 2),
+    down=_rarely(st.just(False), st.just(True), one_in=12),
+    money=_BUDGETS,
+    error=_ERRORS,
+    deliveries=st.lists(
+        st.sampled_from([Delivery.SENT, Delivery.LOGGED, Delivery.FAILED]), min_size=3, max_size=3
+    ).map(tuple),
+    restart=_rarely(st.just(False), st.just(True), one_in=25),
+    audience=_rarely(st.none(), st.sampled_from(AUDIENCES), one_in=25),
+)
+
+
+@given(
+    start=st.sampled_from(STARTS),
+    old=st.dictionaries(st.sampled_from(JOB_KINDS), st.integers(0, 3), max_size=3),
+    looks=st.lists(LOOKS, min_size=1, max_size=40),
+    secrets=_SECRETS,
+)
+def test_each_dead_job_is_in_one_delivered_notice_through_check(
+    start: float, old: dict[str, int], looks: list[Look], secrets: Secrets
+) -> None:
+    state = empty()
+    audience = AUDIENCES[0]
+    totals = dict(old)
+    base: dict[str, int] | None = None  # the totals at the first check that read the database
+    # The baseline of the model: the first one, plus the counts of each delivered notice.
+    expected: dict[str, int] | None = None
+    run = 0  # the count of the steps back of the clock
+    epoch = 0
+    dead_at: dict[tuple[int, int], float] = {}
+    budget_days: dict[tuple[int, int], set[date]] = {}
+    done_at: float | None = None
+    for look in looks:
+        if look.restart:
+            state = _exact(restarted(loads(dumps(state))))
+        if look.audience is not None and look.audience != audience:
+            audience = look.audience
+            epoch += 1
+        now = start if done_at is None else done_at + look.dt
+        run += done_at is not None and look.dt < 0
+        for kind in look.deaths:
+            totals[kind] = totals.get(kind, 0) + 1
+        alive = Liveness(mtime=now - 5.0)
+        dead = DeadJobs(totals=tuple(sorted(totals.items())), newest_error=look.error)
+        obs = Observation(
+            worker=alive,
+            bot=alive,
+            database=None
+            if look.down
+            else DatabaseView(
+                queue=Queue(ready=0, oldest_ready_at=None, newest_attempt_end_at=None),
+                dead=dead,
+                budget=look.money,
+            ),
+            database_error=f"OperationalError: {VALUE}" if look.down else None,
+        )
+        if base is None and not look.down:
+            base = dict(totals)
+            expected = dict(totals)
+
+        outcome = check(state, obs, now=now, zone=HELSINKI, audience=audience, secrets=secrets)
+        state = _exact(outcome.state)
+        texts = [message.text for message in state.outbox] + list(outcome.unknown)
+        for text in texts:
+            assert _units(text) <= MESSAGE_CHARS, "a text fits into one message"
+            assert not any(value in text for value in secrets.values), "I14: no secret"
+            assert not any(part in text for part in PARTS), "I14: no part of a secret"
+        assert all(message.text.startswith(PREFIX[message.kind]) for message in outcome.send), "I16"
+
+        sent_at = now + 0.4
+        for message, delivery in zip(outcome.send, look.deliveries, strict=False):
+            before = state.memory.dead_base or {}
+            state = _exact(record(state, message.id, delivery, now=sent_at, zone=HELSINKI))
+            if delivery is Delivery.FAILED:
+                break
+            if message.key == DEAD:
+                # The notice counts the jobs after the baseline of its delivery, and the baseline
+                # moves past them: each job is in one delivered notice.
+                counts = _counts(message.text)
+                after = state.memory.dead_base or {}
+                assert {k: after.get(k, 0) - before.get(k, 0) for k in after | before} == {
+                    k: counts.get(k, 0) for k in after | before
+                }, "I6: a notice counts the jobs after the baseline"
+                assert expected is not None
+                for kind, count in counts.items():
+                    expected[kind] = expected.get(kind, 0) + count
+                last = dead_at.get((epoch, run))
+                assert last is None or sent_at - last >= DEAD_GAP, "I6: 1 h between notices"
+                dead_at[epoch, run] = sent_at
+            if message.key == BUDGET:
+                days = budget_days.setdefault((epoch, run), set())
+                assert _day(sent_at) not in days, "I5: one notice of the budget for each date"
+                days.add(_day(sent_at))
+        # Each job after the baseline is in a delivered notice, or still above the baseline. No
+        # job is in a notice before it failed.
+        moved = state.memory.dead_base
+        if base is None:
+            assert moved is None
+        else:
+            assert moved is not None
+            assert expected is not None
+            assert _nonzero(moved) == _nonzero(expected), (
+                "I6: only the delivery of a notice moves the baseline, by the jobs that it counts"
+            )
+            assert all(moved.get(kind, 0) >= count for kind, count in base.items())
+            assert all(count <= totals.get(kind, 0) for kind, count in moved.items())
+        state = _exact(loads(dumps(finish(state, now=sent_at))))
+        done_at = sent_at
+
+
+_OBSERVATIONS = st.builds(
+    Observation,
+    worker=st.none(),
+    bot=st.none(),
+    database=st.none()
+    | st.builds(
+        DatabaseView,
+        queue=st.just(Queue(ready=0, oldest_ready_at=None, newest_attempt_end_at=None)),
+        dead=st.builds(
+            DeadJobs,
+            totals=st.dictionaries(st.sampled_from(JOB_KINDS), st.integers(0, 10**9)).map(
+                lambda totals: tuple(sorted(totals.items()))
+            ),
+            newest_error=_ERRORS,
+        ),
+        budget=_BUDGETS,
+    ),
+)
+
+
+@given(
+    state=_STATES,
+    obs=_OBSERVATIONS,
+    audience=st.sampled_from(AUDIENCES),
+    now=_NOWS,
+    sent_at=_NOWS,
+    deliveries=st.lists(st.sampled_from(Delivery), min_size=8, max_size=8),
+    normal=st.booleans(),
+    secrets=_SECRETS,
+)
+def test_each_time_after_check_stays_in_the_bound_and_each_text_fits(
+    state: WatchState,
+    obs: Observation,
+    audience: str,
+    now: float,
+    sent_at: float,
+    deliveries: list[Delivery],
+    normal: bool,
+    secrets: Secrets,
+) -> None:
+    # The spec of m6-7c, section 11, items 3 and 9: with each time in [0, LAST_TIME) as input,
+    # each time of the state after check stays in the bound, and each text of the outbox has at
+    # most MESSAGE_CHARS UTF-16 code units, also a reminder of long alerts after the hide.
+    if normal and now >= 60.0:
+        # The last check was 60 s ago, so this check is a normal check: it can enqueue a
+        # reminder, and it renders a reminder that waits again.
+        state = state.model_copy(update={"last_check_at": now - 60.0, "last_done_at": now - 59.6})
+
+    outcome = check(state, obs, now=now, zone=HELSINKI, audience=audience, secrets=secrets)
+
+    new = _exact(outcome.state)
+    for message in new.outbox:
+        assert _units(message.text) <= MESSAGE_CHARS, "a text fits into one message"
+        assert not any(value in message.text for value in secrets.values), "I14: no secret"
+        if message.kind is Kind.REMINDER and not is_wake(state, now):
+            # A normal check renders each reminder of the outbox again from the open alerts.
+            assert message.text.startswith(REMINDER), "I16"
+    for message, delivery in zip(outcome.send, deliveries, strict=False):
+        new = _exact(record(new, message.id, delivery, now=sent_at, zone=HELSINKI))

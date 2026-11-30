@@ -7,6 +7,7 @@ last mark at 09:00:00 on Tue 24 Nov 2026, and a restart at 09:20 makes it mark a
 
 import math
 from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -16,22 +17,36 @@ from unshelve.watch.decide import (
     Delivery,
     Outcome,
     Outgoing,
+    PingVerdict,
     advance,
+    check,
     finish,
     is_wake,
+    ping_verdict,
     prepare,
     record,
     restarted,
 )
+from unshelve.watch.hide import Secrets
 from unshelve.watch.limits import (
     CHECK_EVERY,
     CLOSE_AFTER,
     DEAD_EVERY,
     OPEN_AFTER,
     REMIND_EVERY,
+    TELL_WITHIN,
     WAKE_AFTER,
 )
-from unshelve.watch.observations import DatabaseView, DeadJobs, Liveness, Observation, Queue
+from unshelve.watch.messages import FINE_AGAIN, NEEDS_A_LOOK, REMINDER
+from unshelve.watch.observations import (
+    Budget,
+    DatabaseView,
+    DeadJobs,
+    Liveness,
+    Observation,
+    Queue,
+    Refusals,
+)
 from unshelve.watch.results import Clear, Finding, Result, Unknown
 from unshelve.watch.rules import evaluate, remember
 from unshelve.watch.state import (
@@ -1152,7 +1167,8 @@ def test_a_wake_check_after_a_normal_check_at_the_same_time_moves_woke_at() -> N
     assert prepared.woke_at == T0904 + 181
 
 
-def test_a_wake_check_after_a_wake_check_keeps_woke_at() -> None:
+def test_a_wake_check_after_a_wake_check_and_a_restart_keeps_woke_at() -> None:
+    # No loop body ended since the start: last_done_at is None, as restarted leaves it.
     state = WatchState(last_normal_at=T0904 - 60, woke_at=T0904)
 
     prepared, wake = prepare(state, now=T0904 + 70, audience=AUDIENCE)
@@ -1160,6 +1176,34 @@ def test_a_wake_check_after_a_wake_check_keeps_woke_at() -> None:
     assert wake is True
     assert prepared.woke_at == T0904
     assert prepared.memory.awake_since == T0904 + 70
+
+
+@pytest.mark.parametrize(
+    ("body", "gap", "moves"),
+    [
+        pytest.param(0.4, 181.0, True, id="a sleep: a gap of 181 s after the body"),
+        pytest.param(0.4, 7200.0, True, id="a sleep: a gap of 2 h after the body"),
+        pytest.param(181.0, 181.0, True, id="a body of 181 s, then a gap of 181 s"),
+        pytest.param(181.0, 180.0, False, id="a body of 181 s, then a gap of 180 s"),
+        pytest.param(181.0, 60.0, False, id="a body of 181 s, then a gap of 60 s"),
+    ],
+)
+def test_a_wake_check_after_a_gap_of_more_than_180_s_in_this_process_moves_woke_at(
+    body: float, gap: float, moves: bool
+) -> None:
+    # A wake check at 09:04:00, and no normal check after it. Its loop body takes ``body``
+    # seconds, and the next check comes ``gap`` seconds after the end of the body. After a body
+    # of 181 s, the next check is a wake check, but only a gap of more than 180 s is a sleep.
+    state = WatchState(
+        last_check_at=T0904, last_done_at=T0904 + body, last_normal_at=T0904 - 60, woke_at=T0904
+    )
+    now = T0904 + body + gap
+
+    prepared, wake = prepare(state, now=now, audience=AUDIENCE)
+
+    assert wake is True
+    assert prepared.woke_at == (now if moves else T0904)
+    assert prepared.memory.awake_since == now
 
 
 def test_a_wake_check_after_the_clock_went_back_starts_the_grace_at_now() -> None:
@@ -2468,3 +2512,838 @@ def test_a_wake_check_enqueues_no_reminder_and_the_next_normal_check_does() -> N
     assert outcome.state.outbox == ()
     assert _sent(later) == [(4, Kind.REMINDER, None)]
     assert state.reminder_at == WED0205 + 60.2
+
+
+# --- D8: ping_verdict (T14) ---------------------------------------------------------------
+
+T0935 = 1795505700.0  # Tue 24 Nov 09:35
+
+
+def _verdict(alerts: dict[str, Alert], now: float, **times: float | None) -> PingVerdict:
+    """The verdict of a state with these alerts after a normal check at ``now`` - 30 s, unless
+    ``times`` gives other times."""
+    state = _state(alerts, at=now - 30).model_copy(update=times)
+    return ping_verdict(state, now=now)
+
+
+def test_an_untold_alert_and_a_blind_watcher_fail_the_ping_after_1800_s() -> None:
+    assert TELL_WITHIN == 1800.0
+
+
+def test_d8_a_logged_needs_a_look_is_untold_after_1801_s_and_the_loop_sees_it_at_0936() -> None:
+    # T14: log mode. The worker alert opens at 09:05:00, and its "needs a look" goes to the log.
+    state = _state({KEY: PENDING}, at=T0904)
+    verdicts: list[tuple[str, PingVerdict]] = []
+    state, _, outcome = _check(state, T0905, {KEY: _found(5)}, delivery=Delivery.LOGGED)
+    for minute in range(1, 33):
+        now = T0905 + 60 * minute
+        state, _, _ = _check(state, now, {KEY: _found(5 + minute)}, delivery=Delivery.LOGGED)
+        verdicts.append((_clock(now), ping_verdict(state, now=now)))
+
+    assert _sent(outcome) == [(4, Kind.NEEDS_A_LOOK, KEY)]
+    assert state.alerts[KEY].delivered_at == T0905 + 0.2
+    assert state.alerts[KEY].told is False
+    assert ping_verdict(state, now=T0935) == PingVerdict(ok=True, untold=(), blind=False)
+    assert ping_verdict(state, now=T0935 + 1) == PingVerdict(ok=False, untold=(KEY,), blind=False)
+    assert [at for at, verdict in verdicts if not verdict.ok][:1] == ["09:36:00"]
+
+
+@pytest.mark.parametrize(
+    ("since", "untold"),
+    [
+        pytest.param(1800.0, (), id="1800 s"),
+        pytest.param(1801.0, (KEY,), id="1801 s"),
+    ],
+)
+@pytest.mark.parametrize(
+    "alert",
+    [
+        pytest.param(OPEN, id="open, not delivered"),
+        pytest.param(OPEN.model_copy(update={"delivered_at": T0905}), id="open, logged"),
+        pytest.param(CLOSING.model_copy(update={"told": False}), id="closing, logged"),
+    ],
+)
+def test_an_open_or_closing_alert_that_nobody_got_is_untold_after_1800_s(
+    alert: Alert, since: float, untold: tuple[str, ...]
+) -> None:
+    verdict = _verdict({KEY: alert}, T0905 + since)
+
+    assert verdict == PingVerdict(ok=untold == (), untold=untold, blind=False)
+
+
+@pytest.mark.parametrize(
+    "alert",
+    [
+        pytest.param(DELIVERED, id="open, told"),
+        pytest.param(CLOSING, id="closing, told"),
+        pytest.param(CLOSED.model_copy(update={"told": False}), id="closed"),
+        pytest.param(PENDING, id="pending"),
+    ],
+)
+def test_a_told_closed_or_pending_alert_is_never_untold(alert: Alert) -> None:
+    assert _verdict({KEY: alert}, T0905 + 86400).untold == ()
+
+
+def test_an_open_alert_with_no_opening_time_is_untold() -> None:
+    alert = OPEN.model_copy(update={"opened_at": None})
+
+    assert _verdict({KEY: alert}, T0905).untold == (KEY,)
+
+
+def test_the_untold_keys_are_sorted() -> None:
+    verdict = _verdict({KEY: OPEN, BOT: OPEN, MODEL: OPEN}, T0905 + 3600)
+
+    assert verdict.untold == (BOT, MODEL, KEY)
+
+
+def test_a_notice_is_never_untold() -> None:
+    # A notice opens no alert. Its message waits for hours here, and the ping is still ok.
+    state = _notices({BUDGET: Notice(seen=90)}, (WAITS_BUDGET,), at=T1427 + 86400)
+
+    assert ping_verdict(state, now=T1427 + 86400 + 30) == PingVerdict(
+        ok=True, untold=(), blind=False
+    )
+
+
+@pytest.mark.parametrize(
+    ("times", "blind"),
+    [
+        pytest.param({"last_normal_at": T0905, "woke_at": T0904}, False, id="normal, 1800 s"),
+        pytest.param({"last_normal_at": T0905 - 1, "woke_at": T0904}, True, id="normal, 1801 s"),
+        pytest.param({"last_normal_at": T0904, "woke_at": T0905}, False, id="woke, 1800 s"),
+        pytest.param({"last_normal_at": T0904, "woke_at": T0905 - 1}, True, id="woke, 1801 s"),
+        pytest.param({"last_normal_at": None, "woke_at": T0905}, False, id="no normal check"),
+        pytest.param({"last_normal_at": T0905, "woke_at": None}, False, id="no wake check"),
+        pytest.param({"last_normal_at": None, "woke_at": None}, True, id="no time"),
+    ],
+)
+def test_the_watcher_is_blind_1801_s_after_the_later_of_the_normal_and_the_wake_check(
+    times: dict[str, float | None], blind: bool
+) -> None:
+    state = WatchState(last_normal_at=times["last_normal_at"], woke_at=times["woke_at"])
+
+    assert ping_verdict(state, now=T0905 + 1800) == PingVerdict(
+        ok=not blind, untold=(), blind=blind
+    )
+
+
+def test_a_blind_watcher_with_an_untold_alert_fails_for_both() -> None:
+    state = WatchState(last_normal_at=T0905, alerts={KEY: OPEN})
+
+    assert ping_verdict(state, now=T0905 + 1801) == PingVerdict(ok=False, untold=(KEY,), blind=True)
+
+
+# --- D15: blind (T21) ---------------------------------------------------------------------
+
+
+def _crash_loop(
+    state: WatchState, start: float, steps: int, results: dict[str, Result]
+) -> list[tuple[float, WatchState]]:
+    """A watcher that crashes in each second check: each process loads the file, makes a wake
+    check, and crashes. Docker starts it again 70 s after the end of the last loop body."""
+    states: list[tuple[float, WatchState]] = []
+    now = start
+    for _ in range(steps):
+        state, wake, _ = _check(restarted(state), now, results)
+        assert wake is True
+        states.append((now, state))
+        now += 70.4
+    return states
+
+
+def test_d15_a_crash_loop_is_blind_1801_s_after_its_first_wake_check() -> None:
+    state, _, _ = _check(_state({}, at=T0904), T0905, {KEY: _found(5)})
+    first = T0905 + 60.4
+
+    states = _crash_loop(state, first, 30, {KEY: _found(6)})
+    last = states[-1][1]
+
+    assert all(state.woke_at == first for _, state in states)
+    assert all(state.last_normal_at == T0905 for _, state in states)
+    # Each wake check deletes the pending alert: no alert can open.
+    assert all(state.alerts == {} for _, state in states)
+    assert ping_verdict(last, now=first + 1800).blind is False
+    assert ping_verdict(last, now=first + 1801).blind is True
+    # The ping after each wake check: the first blind one is 26 steps of 70.4 s after the first.
+    blind = [ping_verdict(state, now=now).blind for now, state in states]
+    assert blind.index(True) == 26
+
+
+def test_d15_after_a_sleep_of_8_h_the_wake_check_is_not_blind() -> None:
+    state = _night(OPEN)
+
+    state, wake, _ = _check(state, T0700, {BOT: BOT_FOUND})
+
+    assert wake is True
+    assert state.woke_at == T0700
+    assert ping_verdict(state, now=T0700 + 0.4) == PingVerdict(ok=True, untold=(), blind=False)
+    assert ping_verdict(state, now=T0700 + 1800).blind is False
+
+
+TUE2159 = 1795550343.0  # Tue 24 Nov 21:59:03
+WED0900 = 1795590000.0  # Wed 25 Nov 09:00
+
+
+def test_d15_a_second_sleep_before_a_normal_check_is_not_blind() -> None:
+    # The last normal check runs at Tue 21:59:03, and the computer sleeps. The lid opens at Wed
+    # 07:00 for about 1 min: one wake check runs, and the computer sleeps again before the next
+    # check. The lid opens again at 09:00. That wake check comes 2 h after the end of the last
+    # loop body of this process, so it moves woke_at.
+    state = _state({}, at=TUE2159)
+
+    state, first, _ = _check(state, WED0700, {})
+    state, second, _ = _check(state, WED0900, {})
+
+    assert (first, second) == (True, True)
+    assert state.last_normal_at == TUE2159
+    assert state.woke_at == WED0900
+    assert ping_verdict(state, now=WED0900 + 0.4) == PingVerdict(ok=True, untold=(), blind=False)
+    assert ping_verdict(state, now=WED0900 + 1800).blind is False
+    assert ping_verdict(state, now=WED0900 + 1801).blind is True
+
+
+def test_d15_a_crash_loop_with_starts_300_s_apart_is_blind_after_1800_s() -> None:
+    # Docker starts the watcher again 300 s after the end of each loop body. restarted forgets
+    # the end of the last loop body, so no wake check of the crash loop counts as a sleep of
+    # this process, and woke_at stays at the first wake check.
+    state, _, _ = _check(_state({}, at=T0904), T0905, {})
+    first = T0905 + 300.4
+    states: list[tuple[float, WatchState]] = []
+    for step in range(8):
+        now = first + 300.4 * step
+        state, wake, _ = _check(restarted(state), now, {})
+        assert wake is True
+        states.append((now, state))
+
+    assert {state.woke_at for _, state in states} == {first}
+    # The ping at each wake check: the first blind one is 6 steps of 300.4 s after the first.
+    assert [ping_verdict(state, now=now).blind for now, state in states] == [False] * 6 + [True] * 2
+
+
+def test_d15_slow_loop_bodies_of_130_s_are_never_blind() -> None:
+    state = _state({}, at=T0904)
+    verdicts: list[bool] = []
+    now = T0904 + 0.4 + CHECK_EVERY
+    for _ in range(30):
+        state, wake, _ = _check(state, now, {KEY: _found(5)}, body=130.0)
+        assert wake is False
+        verdicts += [ping_verdict(state, now=now + offset).blind for offset in (0.0, 130.0, 190.0)]
+        now += 130.0 + CHECK_EVERY
+
+    assert verdicts == [False] * 90
+    assert state.alerts[KEY].phase is Phase.OPEN
+
+
+def test_d15_f4_a_crash_loop_after_the_clock_went_back_1_h_is_blind_after_1801_s() -> None:
+    # A normal check at 09:05:00. The clock goes back 1 h, and the watcher crashes in each
+    # second check from 08:06:00.4 on.
+    state, _, _ = _check(_state({}, at=T0904), T0905, {})
+    first = T0905 + 60.4 - 3600
+
+    states = _crash_loop(state, first, 30, {})
+
+    assert [state.woke_at for _, state in states] == [first] * 30
+    assert [state.last_normal_at for _, state in states] == [None] * 30
+    assert ping_verdict(states[-1][1], now=first + 1800).blind is False
+    assert ping_verdict(states[-1][1], now=first + 1801).blind is True
+
+
+def test_d15_f4_a_crash_loop_that_runs_when_the_clock_goes_back_moves_woke_at() -> None:
+    # The crash loop starts at 09:06:00.4, and its woke_at stays there. At 09:29:28.8 the
+    # clock goes back 1 h: the first wake check after the step moves woke_at to its own time.
+    state, _, _ = _check(_state({}, at=T0904), T0905, {})
+    before = _crash_loop(state, T0905 + 60.4, 21, {})
+    step = before[-1][0] + 70.4 - 3600
+
+    after = _crash_loop(before[-1][1], step, 30, {})
+
+    assert {state.woke_at for _, state in before} == {T0905 + 60.4}
+    assert [state.woke_at for _, state in after] == [step] * 30
+    assert [state.last_normal_at for _, state in after] == [None] * 30
+    assert ping_verdict(after[-1][1], now=step + 1800).blind is False
+    assert ping_verdict(after[-1][1], now=step + 1801).blind is True
+
+
+def test_f4_a_wake_check_after_a_step_back_into_the_last_body_keeps_the_normal_check() -> None:
+    # The normal check at 09:05:00 has a loop body of 130 s. The clock goes back 100 s after
+    # it, so the next check at 09:06:30 is before the end of the body, but not before the
+    # normal check: woke_at moves, and the normal check stays.
+    state, _, _ = _check(_state({}, at=T0904), T0905, {}, body=130.0)
+
+    prepared, wake = prepare(state, now=T0905 + 90, audience=AUDIENCE)
+
+    assert wake is True
+    assert prepared.last_normal_at == T0905
+    assert prepared.woke_at == T0905 + 90
+
+
+def test_f4_a_wake_check_at_the_time_of_the_last_normal_check_keeps_it() -> None:
+    # A restart, and the first check comes at 09:05:00, the time of the last normal check. The
+    # clock is not behind the normal check, so the wake check keeps it and moves woke_at.
+    state = restarted(_state({}, at=T0905))
+
+    prepared, wake = prepare(state, now=T0905, audience=AUDIENCE)
+
+    assert wake is True
+    assert prepared.last_normal_at == T0905
+    assert prepared.woke_at == T0905
+
+
+def test_f4_a_wake_check_behind_the_last_normal_check_forgets_it_and_keeps_the_rest() -> None:
+    state = _state({KEY: DELIVERED}, (NEEDS,), at=T0905)
+
+    prepared, wake = prepare(state, now=T0905 - 3600, audience=AUDIENCE)
+
+    assert wake is True
+    assert prepared == state.model_copy(
+        update={
+            "last_normal_at": None,
+            "woke_at": T0905 - 3600,
+            "memory": state.memory.model_copy(update={"awake_since": T0905 - 3600}),
+        }
+    )
+
+
+# --- check ----------------------------------------------------------------------------------
+
+# Made up for the tests, with the shape of the real secrets: a value of 40 characters, a key of
+# Anthropic, and a bot token.
+VALUE = "Q7" * 20
+SECRETS = Secrets((VALUE,))
+ANTHROPIC_KEY = "sk-ant-api03-" + "Ab0_" * 10
+BOT_TOKEN = "7123456789:" + "A" * 35
+
+
+def _observed(
+    now: float,
+    totals: tuple[tuple[str, int], ...],
+    *,
+    error: str | None = None,
+    money: Budget | None = None,
+    model: Refusals | None = None,
+) -> Observation:
+    alive = Liveness(mtime=now - 5.0)
+    return Observation(
+        worker=alive,
+        bot=alive,
+        database=DatabaseView(
+            queue=Queue(ready=0, oldest_ready_at=None, newest_attempt_end_at=None),
+            dead=DeadJobs(totals=totals, newest_kind="publish_feed", newest_error=error),
+            model=model,
+            budget=money,
+        ),
+    )
+
+
+def _checks(
+    state: WatchState,
+    seen: list[tuple[float, Observation]],
+    *,
+    secrets: Secrets = SECRETS,
+    audience: str = AUDIENCE,
+) -> tuple[WatchState, list[Outcome]]:
+    """The loop with check: each message is delivered at the time of its check."""
+    outcomes: list[Outcome] = []
+    for now, obs in seen:
+        outcome = check(state, obs, now=now, zone=HELSINKI, audience=audience, secrets=secrets)
+        state = outcome.state
+        for message in outcome.send:
+            state = record(state, message.id, Delivery.SENT, now=now, zone=HELSINKI)
+        state = finish(state, now=now + 0.4)
+        outcomes.append(outcome)
+    return state, outcomes
+
+
+def _texts(outcomes: list[Outcome]) -> list[str]:
+    texts: list[str] = []
+    for outcome in outcomes:
+        texts += [message.text for message in outcome.send]
+        texts += [message.text for message in outcome.state.outbox]
+        texts += [*outcome.unknown, *outcome.changes]
+    return texts
+
+
+def test_d10_check_hides_each_secret_of_the_observation() -> None:
+    # A value in the error of the database, a key of Anthropic in the error of the model, and a
+    # bot token in the newest error of the dead jobs.
+    model = Refusals(
+        newest_failure_at=T1002 - 600,
+        newest_success_at=None,
+        error=f"model: 401 authentication_error: a person must fix it: {ANTHROPIC_KEY}",
+    )
+    down = Observation(worker=None, bot=None, database_error=f"OperationalError: {VALUE}")
+    error = f"publish: the bot {BOT_TOKEN} and the key {ANTHROPIC_KEY} and {VALUE}"
+    seen = [
+        (T1002 - 120, _observed(T1002 - 120, (("publish_feed", 2),), model=model)),
+        (T1002 - 60, down),
+        (T1002, _observed(T1002, (("publish_feed", 3),), error=error, model=model)),
+        (T1002 + 60, _observed(T1002 + 60, (("publish_feed", 3),), error=error, model=model)),
+    ]
+
+    state, outcomes = _checks(restarted(_state({})), seen)
+    texts = _texts(outcomes)
+
+    assert [message.text for message in outcomes[-1].send] == [
+        "Unshelve needs a look: 1 job failed for good (publish_feed: 1).\n"
+        "The last error: publish: the bot <bot token> and the key <anthropic key> and <secret>.\n"
+        "Fix: run docker compose logs --since 2h worker, or open the page /stats."
+    ]
+    assert [
+        text for text in texts if VALUE in text or ANTHROPIC_KEY in text or BOT_TOKEN in text
+    ] == []
+    assert state.notices[DEAD].last_at == T1002 + 60
+
+
+def test_check_hides_a_secret_that_no_error_text_holds() -> None:
+    # scrub hides the error texts only. A rule can build a text from another field: here a
+    # secret is the kind of a dead job. The second run of hide_secrets hides it.
+    seen = [
+        (T1002 - 60, _observed(T1002 - 60, ())),
+        (T1002, _observed(T1002, ((VALUE, 1),))),
+        (T1002 + 60, _observed(T1002 + 60, ((VALUE, 1),))),
+    ]
+
+    _, outcomes = _checks(restarted(_state({})), seen)
+
+    assert [message.text for message in outcomes[-1].send] == [
+        "Unshelve needs a look: 1 job failed for good (<secret>: 1).\n"
+        "Fix: run docker compose logs --since 2h worker, or open the page /stats."
+    ]
+
+
+def test_check_cuts_the_error_of_a_notice_to_200_characters() -> None:
+    error = "fatal: " + "x" * 300
+    seen = [
+        (T1002 - 60, _observed(T1002 - 60, ())),
+        (T1002, _observed(T1002, (("publish_feed", 1),), error=error)),
+        (T1002 + 60, _observed(T1002 + 60, (("publish_feed", 1),), error=error)),
+    ]
+
+    _, outcomes = _checks(restarted(_state({})), seen)
+
+    assert outcomes[-1].send[0].text.splitlines()[1] == (
+        "The last error: fatal: " + "x" * 192 + "…."
+    )
+
+
+def test_check_keeps_a_text_with_no_secret_as_it_is() -> None:
+    error = "cannot run git: [Errno 2] No such file or directory: 'git'"
+    seen = [
+        (T1002 - 60, _observed(T1002 - 60, (("publish_feed", 2),))),
+        (T1002, _observed(T1002, (("publish_feed", 5),), error=error)),
+        (T1002 + 60, _observed(T1002 + 60, (("publish_feed", 5),), error=error)),
+    ]
+
+    _, outcomes = _checks(restarted(_state({})), seen, secrets=Secrets())
+
+    assert [message.text for message in outcomes[-1].send] == [
+        "Unshelve needs a look: 3 jobs failed for good (publish_feed: 3).\n"
+        "The last error: cannot run git: [Errno 2] No such file or directory: 'git'.\n"
+        "Fix: run docker compose logs --since 2h worker, or open the page /stats."
+    ]
+
+
+def test_d11_check_sets_the_baseline_at_the_wake_check_of_a_start_and_sends_nothing() -> None:
+    seen = [(T1002 + 60 * minute, _observed(T1002 + 60 * minute, OLD_DEAD)) for minute in range(5)]
+
+    state, outcomes = _checks(restarted(WatchState()), seen)
+
+    assert [outcome.send for outcome in outcomes] == [()] * 5
+    assert state.memory.dead_base == {"enrich_item": 1, "publish_feed": 2}
+    assert state.notices == {}
+    assert outcomes[0].state.last_normal_at is None
+    assert outcomes[1].state.last_normal_at == T1002 + 60
+
+
+def test_check_starts_the_grace_at_each_wake_check_and_keeps_the_baseline() -> None:
+    # The start at 10:02, and a sleep of 8 h after it: each first check is a wake check.
+    first = check(
+        restarted(WatchState()),
+        _observed(T1002, (("publish_feed", 2),)),
+        now=T1002,
+        zone=HELSINKI,
+        audience=AUDIENCE,
+        secrets=SECRETS,
+    )
+    later = T1002 + 8 * 3600
+    again = check(
+        finish(first.state, now=T1002 + 0.4),
+        _observed(later, (("publish_feed", 3),)),
+        now=later,
+        zone=HELSINKI,
+        audience=AUDIENCE,
+        secrets=SECRETS,
+    )
+
+    assert first.state.memory == Memory(awake_since=T1002, dead_base={"publish_feed": 2})
+    assert again.state.memory == Memory(awake_since=later, dead_base={"publish_feed": 2})
+    assert first.send == again.send == ()
+
+
+def test_check_logs_each_change_of_phase_of_a_wake_check() -> None:
+    # A restart while the alert of the worker was closing: the wake check moves it back to open.
+    state = restarted(_state({KEY: CLOSING, BOT: PENDING}, at=T0921))
+
+    outcome = check(
+        state,
+        _observed(T0922, ()),
+        now=T0922,
+        zone=HELSINKI,
+        audience=AUDIENCE,
+        secrets=SECRETS,
+    )
+
+    assert outcome.changes == ("bot.silent: pending -> none", "worker.silent: closing -> open")
+    assert outcome.state.alerts == {KEY: DELIVERED}
+
+
+def test_check_hides_a_secret_in_a_waiting_notice_that_it_renders_again() -> None:
+    # The secret is the kind of a dead job. The first try of the notice fails at 10:03, and the
+    # next check renders the notice that waits again from the new totals.
+    seen = [
+        (T1002 - 60, _observed(T1002 - 60, ()), Delivery.SENT),
+        (T1002, _observed(T1002, ((VALUE, 1),)), Delivery.SENT),
+        (T1002 + 60, _observed(T1002 + 60, ((VALUE, 1),)), Delivery.FAILED),
+        (T1002 + 120, _observed(T1002 + 120, ((VALUE, 2),)), Delivery.SENT),
+    ]
+    state = restarted(_state({}))
+    tried: list[tuple[str, Delivery]] = []
+
+    for now, obs, delivery in seen:
+        outcome = check(state, obs, now=now, zone=HELSINKI, audience=AUDIENCE, secrets=SECRETS)
+        state = outcome.state
+        for message in outcome.send:
+            state = record(state, message.id, delivery, now=now, zone=HELSINKI)
+            tried.append((message.text, delivery))
+            if delivery is Delivery.FAILED:
+                break
+        state = finish(state, now=now + 0.4)
+
+    fix = "\nFix: run docker compose logs --since 2h worker, or open the page /stats."
+    assert tried == [
+        ("Unshelve needs a look: 1 job failed for good (<secret>: 1)." + fix, Delivery.FAILED),
+        ("Unshelve needs a look: 2 jobs failed for good (<secret>: 2)." + fix, Delivery.SENT),
+    ]
+    assert state.memory.dead_base == {VALUE: 2}
+
+
+# The model alert of T1 and an alert of the web app whose problem names the address of the web
+# app with a user part 66 times. The hidden form of each address is 7 characters longer.
+WEB_ERRORS = ("the web app gives errors at http://a@web:3000 " * 66).strip()
+
+
+def test_check_cuts_a_reminder_after_it_hides_each_secret() -> None:
+    web = MODEL_OPEN.model_copy(
+        update={"opened_at": T0205 + 60, "problem": WEB_ERRORS, "fix": "run docker compose ps"}
+    )
+    state = _state({MODEL: MODEL_OPEN, "web.down": web}, at=WED0205 - 60)
+
+    outcome = check(
+        state,
+        _observed(WED0205, ()),
+        now=WED0205,
+        zone=HELSINKI,
+        audience=AUDIENCE,
+        secrets=SECRETS,
+    )
+
+    # Without the hide, the text of both alerts fits: 3,382 UTF-16 code units. With the hide, it
+    # has 3,844. So the reminder keeps only the first alert.
+    assert [message.text for message in outcome.send] == [
+        R_WED0205.replace("1 alert still open", "2 alerts still open") + "\n1 more alert is open."
+    ]
+
+
+def test_check_hides_a_secret_in_an_alert_that_a_cut_reminder_keeps() -> None:
+    # The problem of the first alert holds a secret, and the second alert makes the reminder
+    # too long. The cut keeps the first alert, and its text is hidden too.
+    first = MODEL_OPEN.model_copy(update={"problem": f"the key {VALUE} is refused"})
+    web = MODEL_OPEN.model_copy(
+        update={"opened_at": T0205 + 60, "problem": WEB_ERRORS, "fix": "run docker compose ps"}
+    )
+    state = _state({MODEL: first, "web.down": web}, at=WED0205 - 60)
+
+    outcome = check(
+        state,
+        _observed(WED0205, ()),
+        now=WED0205,
+        zone=HELSINKI,
+        audience=AUDIENCE,
+        secrets=SECRETS,
+    )
+
+    assert [message.text for message in outcome.send] == [
+        R_WED0205.replace("1 alert still open", "2 alerts still open").replace(
+            "the Claude API refuses the key (401 authentication_error)",
+            "the key <secret> is refused",
+        )
+        + "\n1 more alert is open."
+    ]
+
+
+def test_check_hides_a_secret_in_each_waiting_message_of_an_alert() -> None:
+    # A "needs a look" of the web app and a "fine again" of the worker wait, and each holds the
+    # secret. The rules of this check give no result for an alert, but check hides each text of
+    # the outbox.
+    look = OTHER.model_copy(
+        update={
+            "text": f"Unshelve needs a look: the web app refuses {VALUE}.\n"
+            "Fix: run docker compose ps."
+        }
+    )
+    fine = FINE.model_copy(update={"text": F_0922.replace("a mark at 09:21", f"a mark of {VALUE}")})
+    state = _state({KEY: CLOSED}, (fine, look), at=T0922)
+
+    outcome = check(
+        state,
+        _observed(T0922 + 60, ()),
+        now=T0922 + 60,
+        zone=HELSINKI,
+        audience=AUDIENCE,
+        secrets=SECRETS,
+    )
+
+    assert outcome.send == (
+        Outgoing(
+            id=2,
+            kind=Kind.FINE_AGAIN,
+            key=KEY,
+            text=F_0922.replace("a mark at 09:21", "a mark of <secret>"),
+        ),
+        Outgoing(
+            id=3,
+            kind=Kind.NEEDS_A_LOOK,
+            key="web.down",
+            text="Unshelve needs a look: the web app refuses <secret>.\n"
+            "Fix: run docker compose ps.",
+        ),
+    )
+
+
+# A made-up password that ends with "Unshelve", the first word of each prefix.
+UNSHELVE_TAIL = "books4-Unshelve"
+PREFIX = {Kind.NEEDS_A_LOOK: NEEDS_A_LOOK, Kind.FINE_AGAIN: FINE_AGAIN, Kind.REMINDER: REMINDER}
+
+
+def test_check_keeps_the_prefix_of_each_text_when_a_secret_ends_with_unshelve() -> None:
+    # The rule of the cut start hides the last 8 or more characters of a secret at the start of
+    # a text. At Wed 02:05, a budget notice, a notice of 3 dead jobs and the reminder of the
+    # model alert go out, and a "fine again" of the worker waits. check hides the part after the
+    # prefix, so each text is the same as with no secret.
+    state = _state({MODEL: MODEL_OPEN, KEY: CLOSED}, (FINE,), at=WED0205 - 60).model_copy(
+        update={
+            "notices": {BUDGET: Notice(seen=1), DEAD: Notice(seen=1)},
+            "memory": Memory(awake_since=T0205, dead_base={"publish_feed": 2}),
+        }
+    )
+    money = Budget(spent_usd=Decimal("1.0021"), budget_usd=Decimal("1.00"), waiting=1)
+
+    outcome = check(
+        state,
+        _observed(WED0205, (("publish_feed", 5),), money=money),
+        now=WED0205,
+        zone=HELSINKI,
+        audience=AUDIENCE,
+        secrets=Secrets((UNSHELVE_TAIL,)),
+    )
+
+    assert [(message.id, message.kind, message.key) for message in outcome.send] == [
+        (2, Kind.FINE_AGAIN, KEY),
+        (4, Kind.NEEDS_A_LOOK, BUDGET),
+        (5, Kind.NEEDS_A_LOOK, DEAD),
+        (6, Kind.REMINDER, None),
+    ]
+    assert [message.text for message in outcome.send] == [F_0922, N_BUDGET, _n_dead(3), R_WED0205]
+    assert all(message.text.startswith(PREFIX[message.kind]) for message in outcome.send)
+    assert not any(UNSHELVE_TAIL in message.text for message in outcome.send)
+
+
+@pytest.mark.parametrize(
+    ("text", "hidden"),
+    [
+        pytest.param(
+            f"Unshelve needs a look: \nthe web app refuses {VALUE}.",
+            "Unshelve needs a look: \nthe web app refuses <secret>.",
+            id="a line break after the prefix",
+        ),
+        pytest.param(
+            f'Unshelve is fine again: the bot sent "Unshelve needs a look: {VALUE}".',
+            'Unshelve is fine again: the bot sent "Unshelve needs a look: <secret>".',
+            id="another prefix after the prefix",
+        ),
+        pytest.param(
+            f'The web app says "Unshelve reminder: {VALUE}".',
+            'The web app says "Unshelve reminder: <secret>".',
+            id="a prefix that is not at the start",
+        ),
+    ],
+)
+def test_check_changes_only_the_secrets_of_a_waiting_text(text: str, hidden: str) -> None:
+    # The file of the state can hold a waiting text that the messages of this version do not
+    # make, for example a text of an earlier version. check hides the part after the prefix at
+    # the start of the text, or the whole text when no prefix is at its start. Each other
+    # character stays.
+    state = _state({}, (OTHER.model_copy(update={"text": text}),), at=T0922)
+
+    outcome = check(
+        state,
+        _observed(T0922 + 60, ()),
+        now=T0922 + 60,
+        zone=HELSINKI,
+        audience=AUDIENCE,
+        secrets=SECRETS,
+    )
+
+    assert outcome.send == (Outgoing(id=3, kind=Kind.NEEDS_A_LOOK, key="web.down", text=hidden),)
+
+
+def test_check_keeps_the_text_of_a_waiting_reminder_at_a_wake_check() -> None:
+    # A wake check changes no message that waits: it only hides each text. The next normal check
+    # renders the reminder again, before it sends it.
+    old = Message(id=4, kind=Kind.REMINDER, key=None, text=R_WED0205, created_at=WED0205, tries=1)
+    state = restarted(_state({MODEL: MODEL_OPEN}, (old,), next_id=5, at=WED0205))
+
+    wake = check(
+        state,
+        _observed(WED0505, ()),
+        now=WED0505,
+        zone=HELSINKI,
+        audience=AUDIENCE,
+        secrets=SECRETS,
+    )
+    normal = check(
+        finish(wake.state, now=WED0505 + 0.4),
+        _observed(WED0505 + 60, ()),
+        now=WED0505 + 60,
+        zone=HELSINKI,
+        audience=AUDIENCE,
+        secrets=SECRETS,
+    )
+
+    assert wake.send == ()
+    assert wake.state.outbox == (old,)
+    assert normal.send == (
+        Outgoing(id=4, kind=Kind.REMINDER, key=None, text=R_WED0205.replace("(1 d)", "(1 d 3 h)")),
+    )
+
+
+def test_check_sets_the_times_of_a_normal_check_as_floats() -> None:
+    state, _ = _checks(restarted(WatchState()), [(1795507320, _observed(1795507320, ()))])
+
+    outcome = check(
+        state,
+        _observed(1795507380, ()),
+        now=1795507380,
+        zone=HELSINKI,
+        audience=AUDIENCE,
+        secrets=SECRETS,
+    )
+
+    assert type(outcome.state.last_check_at) is float
+    assert type(outcome.state.last_normal_at) is float
+    assert outcome.state.last_normal_at == 1795507380.0
+
+
+def test_check_sends_no_waiting_notice_at_a_wake_check() -> None:
+    state = _notices({DEAD: Notice(seen=2)}, (WAITS_DEAD,), at=T1002, base={"publish_feed": 2})
+
+    outcome = check(
+        restarted(state),
+        _observed(T1002 + 60, (("enrich_item", 1), ("publish_feed", 5))),
+        now=T1002 + 60,
+        zone=HELSINKI,
+        audience=AUDIENCE,
+        secrets=SECRETS,
+    )
+
+    assert outcome.send == ()
+    assert outcome.state.outbox == (WAITS_DEAD,)
+
+
+def test_check_evaluates_with_the_baseline_that_remember_sets_at_the_same_check() -> None:
+    # No baseline yet, and a notice with one finding. The first view of the database sets the
+    # baseline, and the same check reads it: the old dead jobs give a clear, not an unknown.
+    state = _notices({DEAD: Notice(seen=1)}, at=T1002)
+
+    outcome = check(
+        state,
+        _observed(T1002 + 60, (("publish_feed", 2),)),
+        now=T1002 + 60,
+        zone=HELSINKI,
+        audience=AUDIENCE,
+        secrets=SECRETS,
+    )
+
+    assert outcome.unknown == ()
+    assert outcome.state.memory.dead_base == {"publish_feed": 2}
+    assert outcome.state.notices == {DEAD: Notice(seen=0)}
+
+
+def test_the_unknowns_of_a_check_name_each_key_with_a_record() -> None:
+    state = _notices({DEAD: Notice(seen=1)}, base={"publish_feed": 2})
+    down = Observation(worker=None, bot=None, database_error="OperationalError: refused")
+
+    outcome = check(state, down, now=T1427, zone=HELSINKI, audience=AUDIENCE, secrets=SECRETS)
+
+    assert outcome.unknown == ("dead.new: the watcher cannot read the database",)
+    assert outcome.state.notices == {DEAD: Notice(seen=1)}
+
+
+def test_the_unknowns_of_a_check_are_sorted_and_empty_with_no_record() -> None:
+    down = Observation(worker=None, bot=None, database_error="OperationalError: refused")
+    both = _notices({DEAD: Notice(seen=1), BUDGET: Notice(seen=3)}, base={})
+
+    with_records = check(both, down, now=T1427, zone=HELSINKI, audience=AUDIENCE, secrets=SECRETS)
+    without = check(
+        _notices({}), down, now=T1427, zone=HELSINKI, audience=AUDIENCE, secrets=SECRETS
+    )
+
+    assert with_records.unknown == (
+        "budget.used: the watcher cannot read the database",
+        "dead.new: the watcher cannot read the database",
+    )
+    assert without.unknown == ()
+
+
+def test_the_unknowns_of_a_check_name_no_record_of_an_old_audience() -> None:
+    # The new bot forgets the notices of the old one, so no key has a record after the check.
+    down = Observation(worker=None, bot=None, database_error="OperationalError: refused")
+    both = _notices({DEAD: Notice(seen=1), BUDGET: Notice(seen=3)}, base={})
+
+    outcome = check(both, down, now=T1427, zone=HELSINKI, audience=NEW_BOT, secrets=SECRETS)
+
+    assert outcome.unknown == ()
+    assert outcome.state.notices == {}
+
+
+def test_the_unknown_of_a_budget_that_is_not_a_number_names_the_reason() -> None:
+    state = _notices({BUDGET: Notice(seen=1)}, base={})
+    money = Budget(spent_usd=Decimal("NaN"), budget_usd=Decimal("1.00"), waiting=1)
+
+    outcome = check(
+        state,
+        _observed(T1427, (), money=money),
+        now=T1427,
+        zone=HELSINKI,
+        audience=AUDIENCE,
+        secrets=SECRETS,
+    )
+
+    assert outcome.unknown == ("budget.used: the budget is not a number: NaN of 1.00",)
+
+
+def test_after_a_new_audience_check_keeps_the_baseline_and_the_new_chat_gets_the_new_jobs() -> None:
+    # The old chat got the notice of the totals 5. The new chat gets a notice of the 2 jobs
+    # after it, at once: the gate of the old chat is forgotten.
+    notice = Notice(seen=0, last_at=T1002, last_day="2026-11-24")
+    state = _notices({DEAD: notice}, at=T1002 + 60, base={"publish_feed": 5})
+    seen = [
+        (T1002 + 120, _observed(T1002 + 120, (("publish_feed", 7),))),
+        (T1002 + 180, _observed(T1002 + 180, (("publish_feed", 7),))),
+    ]
+
+    after, outcomes = _checks(state, seen, audience=NEW_BOT)
+
+    assert [_sent(outcome) for outcome in outcomes] == [[], [(4, Kind.NEEDS_A_LOOK, DEAD)]]
+    assert outcomes[1].send[0].text == _n_dead(2)
+    assert after.memory.dead_base == {"publish_feed": 7}
