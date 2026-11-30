@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
 from tests.queue.test_worker import add, make_worker, row
+from tests.queue.test_worker_cancel import LIMIT
 from unshelve import alive
 from unshelve.contracts.enums import JobKind, JobState
 from unshelve.contracts.jobs import FetchItemPayload, JobContext
@@ -36,13 +37,21 @@ def folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 @contextlib.asynccontextmanager
 async def looping(worker: Worker, stop: asyncio.Event) -> AsyncGenerator[asyncio.Task[None]]:
     """``worker.run_forever(stop)`` as a task. A task that still runs at the end is cancelled,
-    also when the test failed, so that no worker outlives its test database."""
+    also when the test failed, so that no worker outlives its test database.
+
+    The wait for its end has a limit: a worker that loses its cancel fails the test, and does
+    not hang the suite (tests/queue/test_worker_cancel.py)."""
     task = asyncio.create_task(worker.run_forever(stop))
     try:
         yield task
     finally:
         if not task.done():
             task.cancel()
+        await asyncio.wait({task}, timeout=LIMIT)
+        if not task.done():
+            stop.set()
+            await asyncio.wait({task}, timeout=LIMIT)
+            pytest.fail(f"the worker still ran {LIMIT} s after its cancel")
         with contextlib.suppress(asyncio.CancelledError):
             await task
 
