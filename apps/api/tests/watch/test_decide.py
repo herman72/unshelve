@@ -2823,6 +2823,7 @@ def _observed(
     error: str | None = None,
     money: Budget | None = None,
     model: Refusals | None = None,
+    voyage: Refusals | None = None,
 ) -> Observation:
     alive = Liveness(mtime=now - 5.0)
     return Observation(
@@ -2832,6 +2833,7 @@ def _observed(
             queue=Queue(ready=0, oldest_ready_at=None, newest_attempt_end_at=None),
             dead=DeadJobs(totals=totals, newest_kind="publish_feed", newest_error=error),
             model=model,
+            voyage=voyage,
             budget=money,
         ),
     )
@@ -2888,7 +2890,10 @@ def test_d10_check_hides_each_secret_of_the_observation() -> None:
     assert [message.text for message in outcomes[-1].send] == [
         "Unshelve needs a look: 1 job failed for good (publish_feed: 1).\n"
         "The last error: publish: the bot <bot token> and the key <anthropic key> and <secret>.\n"
-        "Fix: run docker compose logs --since 2h worker, or open the page /stats."
+        "Fix: run docker compose logs --since 2h worker, or open the page /stats.",
+        "Unshelve needs a look: the Claude API refuses the key (401 authentication_error).\n"
+        "Fix: put a working ANTHROPIC_API_KEY into .env, run docker compose up -d --wait, "
+        "then run docker compose exec worker unshelve llm check.",
     ]
     assert [
         text for text in texts if VALUE in text or ANTHROPIC_KEY in text or BOT_TOKEN in text
@@ -3531,3 +3536,143 @@ def test_check_cuts_the_error_of_the_database_to_200_characters() -> None:
         f"OperationalError: {'x' * 181}\u2026.\n"
         "Fix: run docker compose ps db, then run docker compose up -d --wait."
     )
+
+
+ERROR_401 = "model: 401 authentication_error: a person must fix it"
+N_401 = (
+    "Unshelve needs a look: the Claude API refuses the key (401 authentication_error).\n"
+    "Fix: put a working ANTHROPIC_API_KEY into .env, run docker compose up -d --wait, "
+    "then run docker compose exec worker unshelve llm check."
+)
+
+
+def test_check_hides_a_secret_in_the_errors_of_the_providers_and_still_reads_the_status() -> None:
+    # A key of Anthropic in the error of the model, and a value in the error of Voyage. scrub
+    # hides them, and the mark and the status stay.
+    model = Refusals(
+        newest_failure_at=T1002 - 600,
+        newest_success_at=T1002 - 3600,
+        error=f"{ERROR_401}: {ANTHROPIC_KEY}",
+    )
+    voyage = Refusals(
+        newest_failure_at=T1002 - 600,
+        newest_success_at=None,
+        error=f"embed: voyage 403: a person must fix it: {VALUE}",
+    )
+    seen = [(now, _observed(now, (), model=model, voyage=voyage)) for now in (T1002, T1002 + 60)]
+
+    _, outcomes = _checks(_state({}, at=T1002 - 60), seen)
+
+    assert [(message.key, message.text) for message in outcomes[1].send] == [
+        (MODEL, N_401),
+        (
+            "voyage.refused",
+            "Unshelve needs a look: Voyage refuses the key (voyage 403).\n"
+            "Fix: put a working VOYAGE_API_KEY into .env, run docker compose up -d --wait, "
+            "then run docker compose exec worker unshelve embeddings backfill.",
+        ),
+    ]
+    assert [text for text in _texts(outcomes) if VALUE in text or ANTHROPIC_KEY in text] == []
+
+
+def test_check_hides_a_secret_in_the_kind_of_a_waiting_job() -> None:
+    # A secret of small letters and digits has the form of a kind. scrub hides the error texts
+    # only, and the second run of hide_secrets hides the kind in the details.
+    secret = "q7" * 20
+    model = Refusals(
+        newest_failure_at=T1002 - 110,
+        newest_success_at=None,
+        error=ERROR_401,
+        waiting=((secret, 1),),
+        next_try_at=T1002 + 120,
+        last_try_at=T1002 + 120,
+    )
+    seen = [(now, _observed(now, (), model=model)) for now in (T1002, T1002 + 60)]
+
+    _, outcomes = _checks(_state({}, at=T1002 - 60), seen, secrets=Secrets((secret,)))
+
+    assert [message.text for message in outcomes[1].send] == [
+        N_401.replace(".\nFix:", ".\n1 <secret> job waits. Its next try is at 10:04.\nFix:")
+    ]
+
+
+def _failed(state: WatchState, at: float) -> WatchState:
+    """``state`` with a marked failure of the model at ``at`` that a check saw."""
+    memory = state.memory.model_copy(update={"failed_at": {MODEL: at}})
+    return state.model_copy(update={"memory": memory})
+
+
+def test_check_keeps_the_newest_failure_that_a_check_saw_when_an_older_one_is_in_view() -> None:
+    # A check saw the failure of 10:02. Now only a failure of 09:52 is in view, and the newest
+    # success is at 09:57: it is older than the failure of 10:02.
+    model = Refusals(newest_failure_at=T1002 - 600, newest_success_at=T1002 - 300, error=ERROR_401)
+    now = T1002 + 60
+
+    outcome = check(
+        _failed(_state({}, at=T1002), T1002),
+        _observed(now, (), model=model),
+        now=now,
+        zone=HELSINKI,
+        audience=AUDIENCE,
+        secrets=SECRETS,
+    )
+
+    assert outcome.state.memory.failed_at == {MODEL: T1002}
+    assert outcome.state.alerts == {
+        MODEL: Alert(
+            phase=Phase.PENDING,
+            seen=1,
+            problem="the Claude API refuses the key (401 authentication_error)",
+            fix=MODEL_FOUND.fix,
+        )
+    }
+
+
+def test_check_keeps_a_marked_failure_when_the_mark_is_after_the_cut() -> None:
+    # The mark of the error comes after the cut at 200 characters. remember reads the error before
+    # the cut, so the failure of 10:01 counts. The success of 09:57 is older: it gives no clear.
+    error = "x" * 250 + " " + ERROR_401
+    model = Refusals(newest_failure_at=T1002 - 60, newest_success_at=T1002 - 300, error=error)
+
+    outcome = check(
+        _failed(_state({}, at=T1002 - 60), T1002 - 600),
+        _observed(T1002, (), model=model),
+        now=T1002,
+        zone=HELSINKI,
+        audience=AUDIENCE,
+        secrets=SECRETS,
+    )
+
+    assert outcome.state.memory.failed_at == {MODEL: T1002 - 60}
+    later = Refusals(newest_failure_at=None, newest_success_at=T1002 - 300)
+    assert evaluate(
+        _observed(T1002 + 60, (), model=later), outcome.state.memory, now=T1002 + 60, zone=HELSINKI
+    )[MODEL] == Unknown(
+        key=MODEL, why="the marked failure left the view, and no success came after it"
+    )
+
+
+@pytest.mark.parametrize("audience", [AUDIENCE, NEW_BOT])
+@pytest.mark.parametrize("restart", [False, True], ids=["no restart", "a restart"])
+def test_a_restart_and_a_new_audience_keep_the_failures_that_a_check_saw(
+    audience: str, restart: bool
+) -> None:
+    # The failure of 10:02 left the view, and no success came after it. Only the memory of the
+    # failure keeps the alert from a clear by the success of 09:57.
+    state = _failed(_state({}, at=T1002), T1002)
+    model = Refusals(newest_failure_at=None, newest_success_at=T1002 - 300)
+    now = T1002 + 60
+
+    outcome = check(
+        restarted(state) if restart else state,
+        _observed(now, (), model=model),
+        now=now,
+        zone=HELSINKI,
+        audience=audience,
+        secrets=SECRETS,
+    )
+
+    assert outcome.state.memory.failed_at == {MODEL: T1002}
+    assert evaluate(_observed(now, (), model=model), outcome.state.memory, now=now, zone=HELSINKI)[
+        MODEL
+    ] == Unknown(key=MODEL, why="the marked failure left the view, and no success came after it")

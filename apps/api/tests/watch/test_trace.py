@@ -82,15 +82,17 @@ from unshelve.watch.decide import (
     restarted,
 )
 from unshelve.watch.hide import Secrets
-from unshelve.watch.limits import LAST_TIME, MESSAGE_CHARS
+from unshelve.watch.limits import LAST_TIME, MARK, MESSAGE_CHARS
 from unshelve.watch.messages import FINE_AGAIN, NEEDS_A_LOOK, REMINDER
 from unshelve.watch.observations import (
+    BackupVerdict,
     Budget,
     DatabaseView,
     DeadJobs,
     Liveness,
     Observation,
     Queue,
+    Refusals,
 )
 from unshelve.watch.results import Clear, Finding, Result, Unknown
 from unshelve.watch.state import (
@@ -1098,14 +1100,67 @@ def test_each_dead_job_is_in_one_delivered_notice_through_check(
         done_at = sent_at
 
 
+# A time that a check reads: a time in the bound, or a strange time out of it. A rule gives an
+# unknown for a time out of the bound, and remember keeps no such time.
+_STRANGE = st.sampled_from([-1.0, math.nan, math.inf, LAST_TIME, 1e300])
+_SEEN = _SOME_TIMES | _STRANGE
+_LIVENESS = st.none() | st.builds(
+    Liveness,
+    mtime=_SEEN,
+    started=st.none() | st.integers(),
+    stopped=st.none() | st.integers(),
+    chats_ready=st.none() | st.tuples(st.integers(-1, 9), st.integers(-1, 9)),
+)
+# The kinds of the jobs that wait, also a long kind, a strange kind and the secret.
+_KIND_COUNTS = st.lists(
+    st.tuples(
+        st.sampled_from(JOB_KINDS) | st.from_regex(r"[a-z]{64}", fullmatch=True) | _TEXTS,
+        st.integers(1, 2**63 - 1) | st.integers(-1, 3),
+    ),
+    max_size=7,
+).map(tuple)
+# The errors of a provider: with the mark and the status, with the secret after the mark, or any
+# error text of a dead job.
+_MARKED = st.sampled_from(
+    [
+        f"model: 401 authentication_error: {MARK}",
+        f"embed: voyage 403: {MARK}: Provided API key is invalid.",
+    ]
+)
+_PROVIDER_ERRORS = st.one_of(
+    _MARKED,
+    _ERRORS.map(lambda error: f"model: 404 not_found_error: {MARK}: {error}"),
+    _ERRORS,
+)
+_REFUSALS = st.builds(
+    Refusals,
+    newest_failure_at=_SEEN,
+    newest_success_at=_SEEN,
+    error=_PROVIDER_ERRORS,
+    waiting=_KIND_COUNTS,
+    next_try_at=_SEEN,
+    last_try_at=_SEEN,
+    gave_up=st.lists(
+        st.tuples(
+            st.sampled_from(["embed_failed", "enrich_failed", "fetch_failed", "score_failed"]),
+            st.integers(1, 2**63 - 1),
+        ),
+        max_size=4,
+    ).map(tuple),
+)
 _OBSERVATIONS = st.builds(
     Observation,
-    worker=st.none(),
-    bot=st.none(),
+    worker=_LIVENESS,
+    bot=_LIVENESS,
     database=st.none()
     | st.builds(
         DatabaseView,
-        queue=st.just(Queue(ready=0, oldest_ready_at=None, newest_attempt_end_at=None)),
+        queue=st.builds(
+            Queue,
+            ready=st.integers(0, 3) | st.integers(),
+            oldest_ready_at=_SEEN,
+            newest_attempt_end_at=_SEEN,
+        ),
         dead=st.builds(
             DeadJobs,
             totals=st.dictionaries(st.sampled_from(JOB_KINDS), st.integers(0, 10**9)).map(
@@ -1113,7 +1168,18 @@ _OBSERVATIONS = st.builds(
             ),
             newest_error=_ERRORS,
         ),
+        model=st.none() | _REFUSALS,
+        voyage=st.none() | _REFUSALS,
         budget=_BUDGETS,
+    ),
+    database_error=st.none() | _ERRORS,
+    web_ok=st.none() | st.booleans(),
+    backup=st.none()
+    | st.builds(
+        BackupVerdict,
+        ok=st.booleans(),
+        text=_ERRORS.map(lambda error: error or ""),
+        at=_NOWS | _STRANGE,
     ),
 )
 
