@@ -54,3 +54,8 @@ SILENT_AFTER: Final = 180.0
 NO_PROGRESS_AFTER: Final = 300.0
 # A verdict of the backup service is fresh for this long.
 BACKUP_VERDICT_AGE: Final = 300.0
+# A job that waits after a marked error tries again within this time. It is MODEL_LONGEST_WAIT
+# (pipeline/items.py): a marked error has no retry_after.
+RETRY_WITHIN: Final = 3600.0
+# The mark of an error that a person must fix. It is FIX_BY_HAND (contracts/errors.py).
+MARK: Final = "a person must fix it"

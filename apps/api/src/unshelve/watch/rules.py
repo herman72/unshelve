@@ -30,22 +30,35 @@ this: a fact closes their alerts, and only a new start of the bot or a new verdi
 At each check, ``remember`` runs first. It keeps a fact that a rule needs from one check to the
 next in ``Memory``. Then ``evaluate`` gives one result for each key of ``NOTICES`` and of
 ``ALERTS``. A strange observation gives an unknown, not an error: a time outside the bound of
-the state, a count that is not a whole number, or a kind of the dead jobs that is not a text or
-that comes twice. ``evaluate`` logs nothing: an unknown carries its reason.
+the state, a count that is not a whole number in its range (from 0, or from 1 for the jobs and
+the items of a provider), a kind of the dead jobs that is not a text or that comes twice, or a
+kind or an event type of a provider that is not a known name. ``evaluate`` logs nothing: an
+unknown carries its reason.
 """
 
+import re
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final
 
 from unshelve.watch.format import dollars, duration, local_time
-from unshelve.watch.limits import BACKUP_VERDICT_AGE, LAST_TIME, NO_PROGRESS_AFTER, SILENT_AFTER
+from unshelve.watch.limits import (
+    BACKUP_VERDICT_AGE,
+    LAST_TIME,
+    MARK,
+    NO_PROGRESS_AFTER,
+    RETRY_WITHIN,
+    SILENT_AFTER,
+)
 from unshelve.watch.observations import (
     BackupVerdict,
     Budget,
+    DatabaseView,
     DeadJobs,
+    KindCount,
     Liveness,
     Observation,
     Queue,
+    Refusals,
 )
 from unshelve.watch.results import Clear, Finding, Result, Unknown
 from unshelve.watch.state import Memory
@@ -135,8 +148,98 @@ _BACKUP_FAILED_FIX: Final = (
 )
 _BACKUP_SILENT_FIX: Final = "run docker compose ps backup, then run docker compose up -d --wait"
 
+# The status of a marked error: "401 authentication_error: a person must fix it" of Claude, or
+# "voyage 403: a person must fix it" of Voyage. The mark comes right after the status, so a
+# number elsewhere in the text never counts.
+_STATUS: Final = re.compile(rf"\b([45]\d\d)(?: ([a-z_]+))?: {re.escape(MARK)}")
+# The problem of a provider by the status of its error, and the problem of another status.
+_MODEL_PROBLEMS: Final[Mapping[int, str]] = {
+    401: "the Claude API refuses the key",
+    402: "the Anthropic account has no credit",
+    403: "the Claude API refuses the request",
+    404: "the Claude API does not know the model in UNSHELVE_LLM_MODEL",
+}
+_MODEL_PROBLEM: Final = "the Claude API refuses the request"
+_VOYAGE_PROBLEMS: Final[Mapping[int, str]] = {
+    401: "Voyage refuses the key",
+    403: "Voyage refuses the key",
+}
+_VOYAGE_PROBLEM: Final = "Voyage refuses the request"
+# The fix of a provider by the status of its error, and the fix of another status. llm check
+# makes a real call each time and writes a row of the model: the positive evidence. embeddings
+# backfill stores new vectors.
+_LLM_CHECK: Final = "docker compose exec worker unshelve llm check"
+_MODEL_FIXES: Final[Mapping[int, str]] = {
+    401: "put a working ANTHROPIC_API_KEY into .env, run docker compose up -d --wait, "
+    f"then run {_LLM_CHECK}",
+    402: f"add credit to the Anthropic account, then run {_LLM_CHECK}",
+    403: "check that the key in ANTHROPIC_API_KEY may use the model in UNSHELVE_LLM_MODEL, "
+    f"then run {_LLM_CHECK}",
+    404: "check UNSHELVE_LLM_MODEL in .env (the default is claude-opus-5-5), "
+    f"run docker compose up -d --wait, then run {_LLM_CHECK}",
+}
+_MODEL_FIX: Final = f"run docker compose logs --tail 100 worker, then run {_LLM_CHECK}"
+_VOYAGE_KEY_FIX: Final = (
+    "put a working VOYAGE_API_KEY into .env, run docker compose up -d --wait, "
+    "then run docker compose exec worker unshelve embeddings backfill"
+)
+_VOYAGE_FIXES: Final[Mapping[int, str]] = {401: _VOYAGE_KEY_FIX, 403: _VOYAGE_KEY_FIX}
+_VOYAGE_FIX: Final = "run docker compose logs --tail 100 worker"
+# The clear of a provider that is not in use: (clause, proof).
+_NOT_IN_USE: Final[Mapping[str, tuple[str, str]]] = {
+    MODEL_REFUSED: ("the Claude API is not in use now", "UNSHELVE_PROVIDERS is fake"),
+    VOYAGE_REFUSED: ("Voyage is not in use now", "UNSHELVE_EMBEDDER is fake"),
+}
+# The line of each type of the marked *_failed events: an item went on without a result. The
+# forms for 1 item and for more, and the step that gives the result again.
+_PROCESS_AGAIN: Final = (
+    "Open it in the web app, and press Process again.",
+    "Open each one in the web app, and press Process again.",
+)
+_BACKFILL: Final = "Run docker compose exec worker unshelve embeddings backfill."
+_RESCORE: Final = "Run docker compose exec worker unshelve goals rescore."
+_GAVE_UP: Final[Mapping[str, tuple[str, str, tuple[str, str]]]] = {
+    "embed_failed": (
+        "item was saved without vectors",
+        "items were saved without vectors",
+        (_BACKFILL, _BACKFILL),
+    ),
+    "enrich_failed": (
+        "item was saved without a card",
+        "items were saved without a card",
+        _PROCESS_AGAIN,
+    ),
+    "fetch_failed": (
+        "item was saved without a reading of the image",
+        "items were saved without a reading of the image",
+        _PROCESS_AGAIN,
+    ),
+    "score_failed": (
+        "item got no scores",
+        "items got no scores",
+        (_RESCORE, _RESCORE),
+    ),
+}
+# The jobs of the vectors of the goals: their retry writes no new vector.
+_GOALS_ONLY: Final = (
+    "Only the vectors of the goals wait. The alert closes when the next new item gets its vectors."
+)
+# The details name at most this many kinds of the waiting jobs, so a text fits into a message.
+_KINDS_LISTED: Final = 5
+# A job kind: the name of a job in the code, such as enrich_item.
+_KIND: Final = re.compile(r"[a-z][a-z0-9_]{0,63}")
 # A count of the database is a bigint, so it is less than this.
 _COUNT_END: Final = 2**63
+
+
+def status_of(error: str) -> tuple[int, str | None] | None:
+    """The status and the type of a marked error: (401, "authentication_error") from "model: 401
+    authentication_error: a person must fix it", and (401, None) from "voyage 401: a person must
+    fix it: ...". None for a text with no status right before the mark."""
+    match = _STATUS.search(error)
+    if match is None:
+        return None
+    return int(match.group(1)), match.group(2)
 
 
 def remember(memory: Memory, obs: Observation, *, now: float) -> Memory:
@@ -148,15 +251,29 @@ def remember(memory: Memory, obs: Observation, *, now: float) -> Memory:
       (``within_totals``). The totals only grow, so this happens only after a restore of an
       older copy of the database. Without it, new dead jobs give no notice until the totals
       pass the old baseline. A strange view of the dead jobs changes nothing.
+    - The marked failures. For each provider with a marked failure in view, ``failed_at`` of its
+      key goes up to the time of the failure. It never goes down: the failure can leave the
+      view while the provider still refuses. A time outside the bound of the state is not kept,
+      and neither is the failure of an error with no mark: the query is wrong.
     """
     database = obs.database
     if database is None:
         return memory
     base = memory.dead_base
     lowered = _totals(database.dead) if base is None else within_totals(base, obs)
-    if lowered == base:
-        return memory
-    return memory.model_copy(update={"dead_base": lowered})
+    failed = dict(memory.failed_at)
+    for key, refusals in ((MODEL_REFUSED, database.model), (VOYAGE_REFUSED, database.voyage)):
+        if refusals is None or (refusals.error is not None and MARK not in refusals.error):
+            continue
+        at = refusals.newest_failure_at
+        if at is not None and 0.0 <= at < LAST_TIME:
+            failed[key] = max(failed.get(key, 0.0), float(at))
+    update: dict[str, object] = {}
+    if lowered != base:
+        update["dead_base"] = lowered
+    if failed != memory.failed_at:
+        update["failed_at"] = failed
+    return memory.model_copy(update=update) if update else memory
 
 
 def within_totals(counts: Mapping[str, int], obs: Observation) -> dict[str, int]:
@@ -187,11 +304,13 @@ def evaluate(
     database = obs.database
     results: dict[str, Result] = {}
     if database is None:
-        for key in (*NOTICES, QUEUE_STUCK):
+        for key in (*NOTICES, MODEL_REFUSED, VOYAGE_REFUSED, QUEUE_STUCK):
             results[key] = Unknown(key=key, why=_NO_DATABASE)
     else:
         results[BUDGET_USED] = _budget(database.budget, zone)
         results[DEAD_NEW] = _dead(database.dead, memory.dead_base)
+        for key in (MODEL_REFUSED, VOYAGE_REFUSED):
+            results[key] = _refused(key, database, memory, now=now, zone=zone)
         results[QUEUE_STUCK] = _stuck(database.queue, worker, now=now, zone=zone, awake=awake)
     results[DATABASE_DOWN] = _database(obs)
     results[WORKER_SILENT] = worker
@@ -200,7 +319,7 @@ def evaluate(
     results[WEB_DOWN] = _web(obs.web_ok)
     results[BACKUP_FAILED] = _backup_failed(obs.backup, now=now)
     results[BACKUP_SILENT] = _backup_silent(obs.backup, now=now, awake=awake)
-    return {key: results[key] for key in (*NOTICES, *ALERTS) if key in results}
+    return {key: results[key] for key in (*NOTICES, *ALERTS)}
 
 
 # --- The notices ---------------------------------------------------------------------------
@@ -490,6 +609,136 @@ def _backup_silent(backup: BackupVerdict | None, *, now: float, awake: float) ->
     return Unknown(key=BACKUP_SILENT, why="the verdict is old, in the grace of a wake")
 
 
+# --- The providers -------------------------------------------------------------------------
+
+
+def _refused(
+    key: str, database: DatabaseView, memory: Memory, *, now: float, zone: "ZoneInfo"
+) -> Result:
+    """The rule of ``model.refused`` and of ``voyage.refused``.
+
+    ``failed`` is the newest marked failure that a check saw: ``memory.failed_at`` after
+    ``remember``, and the failure in view of this check. ``success`` is the newest success.
+
+    - A finding when a marked failure is in view and ``success`` is not newer than ``failed``.
+    - A clear when ``success`` is newer than ``failed``: a success came after each marked
+      failure that a check saw. A provider that is not in use gets a clear of its own.
+    - An unknown when no check saw a marked failure, when the error in view has no mark (the
+      query is wrong), and when the failure left the view with no success after it: a later
+      try gave an error with no mark, or a step gave up with no event.
+    """
+    refusals = database.model if key == MODEL_REFUSED else database.voyage
+    if refusals is None:
+        clause, proof = _NOT_IN_USE[key]
+        return Clear(key=key, clause=clause, proof=proof)
+    in_view, success = refusals.newest_failure_at, refusals.newest_success_at
+    times = (in_view, success, refusals.next_try_at, refusals.last_try_at)
+    if not all(_in_bound(at) for at in times):
+        return Unknown(key=key, why="a time of the provider is out of bound")
+    error = refusals.error
+    if error is not None and MARK not in error:
+        return Unknown(key=key, why="the error in view has no mark: the query is wrong")
+    seen = [at for at in (memory.failed_at.get(key), in_view) if at is not None]
+    if not seen:
+        return Unknown(key=key, why="no check saw a marked failure")
+    failed = max(seen)
+    if success is not None and success > failed:
+        return Clear(key=key, clause=FINE[key], proof=_success(key, success, now=now, zone=zone))
+    if in_view is None:
+        return Unknown(
+            key=key, why="the marked failure left the view, and no success came after it"
+        )
+    if error is None:
+        return Unknown(key=key, why="the failure in view has no error text")
+    waiting, gave_up = _counts(refusals.waiting, _KIND), _counts(refusals.gave_up, _GAVE_UP)
+    if waiting is None or gave_up is None:
+        return Unknown(key=key, why="a kind or a count of the failures is strange")
+    status = status_of(error)
+    code, kind = status if status is not None else (None, None)
+    if key == MODEL_REFUSED:
+        clause = _MODEL_PROBLEMS.get(code, _MODEL_PROBLEM) if code else _MODEL_PROBLEM
+        tag = f"{code} {kind}" if kind else f"{code}"
+        fix = _MODEL_FIXES.get(code, _MODEL_FIX) if code else _MODEL_FIX
+    else:
+        clause = _VOYAGE_PROBLEMS.get(code, _VOYAGE_PROBLEM) if code else _VOYAGE_PROBLEM
+        tag = f"voyage {code} {kind}" if kind else f"voyage {code}"
+        fix = _VOYAGE_FIXES.get(code, _VOYAGE_FIX) if code else _VOYAGE_FIX
+    gave_up_lines = [_gave_up_line(event, items) for event, items in gave_up]
+    details: list[str] = []
+    if waiting:
+        details.append(_waiting_line(waiting, refusals, now=now, zone=zone))
+        if key == VOYAGE_REFUSED and all(kind == "score_item" for kind, _ in waiting):
+            details.append(_GOALS_ONLY)
+    details += gave_up_lines
+    retry = (
+        (f"The jobs that waited try again within {int(RETRY_WITHIN // 60)} min.",)
+        if waiting
+        else ()
+    )
+    return Finding(
+        key=key,
+        problem=f"{clause} ({tag})" if code else clause,
+        fix=fix,
+        details=tuple(details),
+        after=(*gave_up_lines, *retry),
+    )
+
+
+def _success(key: str, at: float, *, now: float, zone: "ZoneInfo") -> str:
+    """The positive evidence of a provider: a row of the model, or a new vector."""
+    when = local_time(at, now=now, zone=zone)
+    return f"a call at {when} worked" if key == MODEL_REFUSED else f"a vector at {when} was stored"
+
+
+def _counts(
+    pairs: tuple[KindCount, ...], names: "re.Pattern[str] | Mapping[str, object]"
+) -> list[KindCount] | None:
+    """The pairs (name, count), sorted by name, with the counts of one name added up. None when
+    a name is not a text in ``names`` or a count is not a whole number from 1."""
+    merged: dict[str, int] = {}
+    for name, count in pairs:
+        if not (_known(name, names) and _whole(count, first=1)):
+            return None
+        merged[name] = merged.get(name, 0) + count
+    return sorted(merged.items())
+
+
+def _waiting_line(
+    waiting: list[KindCount], refusals: Refusals, *, now: float, zone: "ZoneInfo"
+) -> str:
+    """ "1 enrich_item job waits. Its next try is at 02:05." or "3 jobs wait (enrich_item 2,
+    fetch_item 1). The next try is at 02:05, the last one by 02:45." A try that is due gives
+    "The next try is due now"."""
+    first, last = refusals.next_try_at, refusals.last_try_at
+    total = sum(count for _, count in waiting)
+    if total == 1:
+        head, start = f"1 {waiting[0][0]} job waits.", "Its next try"
+    else:
+        shown = waiting[:_KINDS_LISTED]
+        listed = ", ".join(f"{kind} {count}" for kind, count in shown)
+        more = len(waiting) - len(shown)
+        if more:
+            listed += f", and {more} more kind" + ("" if more == 1 else "s")
+        head, start = f"{total} jobs wait ({listed}).", "The next try"
+    if first is None:
+        return head
+    when = (
+        f"{start} is at {local_time(first, now=now, zone=zone)}"
+        if first > now
+        else "The next try is due now"
+    )
+    if total > 1 and last is not None and last > now and last > first:
+        when += f", the last one by {local_time(last, now=now, zone=zone)}"
+    return f"{head} {when}."
+
+
+def _gave_up_line(event: str, items: int) -> str:
+    """The line of the marked events of one type, such as "1 item was saved without a card.
+    Open it in the web app, and press Process again." """
+    one, more, steps = _GAVE_UP[event]
+    return f"{items} {one}. {steps[0]}" if items == 1 else f"{items} {more}. {steps[1]}"
+
+
 # --- Helpers -------------------------------------------------------------------------------
 
 
@@ -515,6 +764,14 @@ def _in_bound(at: float | None) -> bool:
     """None, or a time in the bound of the state: at least 0 and less than ``LAST_TIME``. So
     ``local_time`` can write it in each zone. NaN is out of the bound."""
     return at is None or 0.0 <= at < LAST_TIME
+
+
+def _known(name: object, names: "re.Pattern[str] | Mapping[str, object]") -> bool:
+    """True when ``name`` is a text in ``names``: a key of the mapping, or a full match of the
+    pattern."""
+    if not isinstance(name, str):
+        return False
+    return name in names if isinstance(names, Mapping) else names.fullmatch(name) is not None
 
 
 def _whole(count: object, *, first: int) -> bool:
