@@ -9,6 +9,7 @@ import math
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
+from typing import cast
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -39,6 +40,7 @@ from unshelve.watch.limits import (
 )
 from unshelve.watch.messages import FINE_AGAIN, NEEDS_A_LOOK, REMINDER
 from unshelve.watch.observations import (
+    BackupVerdict,
     Budget,
     DatabaseView,
     DeadJobs,
@@ -3083,8 +3085,8 @@ def test_check_hides_a_secret_in_an_alert_that_a_cut_reminder_keeps() -> None:
 
 def test_check_hides_a_secret_in_each_waiting_message_of_an_alert() -> None:
     # A "needs a look" of the web app and a "fine again" of the worker wait, and each holds the
-    # secret. The rules of this check give no result for an alert, but check hides each text of
-    # the outbox.
+    # secret. The rules of this check give no finding, but check hides each text of the
+    # outbox.
     look = OTHER.model_copy(
         update={
             "text": f"Unshelve needs a look: the web app refuses {VALUE}.\n"
@@ -3347,3 +3349,185 @@ def test_after_a_new_audience_check_keeps_the_baseline_and_the_new_chat_gets_the
     assert [_sent(outcome) for outcome in outcomes] == [[], [(4, Kind.NEEDS_A_LOOK, DEAD)]]
     assert outcomes[1].send[0].text == _n_dead(2)
     assert after.memory.dead_base == {"publish_feed": 7}
+
+
+def test_f7_after_a_restore_of_an_older_copy_one_new_dead_job_gives_a_notice() -> None:
+    # The baseline is 7 publish_feed jobs. A restore of an older copy of the database has 3, and
+    # then one more job fails for good.
+    notice = Notice(seen=0, last_at=T1002 - 7200, last_day="2026-11-24")
+    state = _notices({DEAD: notice}, at=T1002 - 60, base={"publish_feed": 7})
+    seen = [
+        (T1002, _observed(T1002, (("publish_feed", 3),))),
+        (T1002 + 60, _observed(T1002 + 60, (("publish_feed", 4),))),
+        (T1002 + 120, _observed(T1002 + 120, (("publish_feed", 4),))),
+    ]
+
+    after, outcomes = _checks(state, seen)
+
+    assert outcomes[0].state.memory.dead_base == {"publish_feed": 3}
+    assert [_sent(outcome) for outcome in outcomes] == [[], [], [(4, Kind.NEEDS_A_LOOK, DEAD)]]
+    assert outcomes[2].send[0].text == (
+        "Unshelve needs a look: 1 job failed for good (publish_feed: 1).\n"
+        "Fix: run docker compose logs --since 2h worker, or open the page /stats."
+    )
+    assert after.memory.dead_base == {"publish_feed": 4}
+
+
+def test_f7_a_notice_from_before_a_restore_moves_the_baseline_only_to_the_totals() -> None:
+    # The baseline is 2 publish_feed jobs, and 3 more fail for good. The notice waits, because
+    # its sends fail. A restore of an older copy of the database has 1 dead job, and the check
+    # of the restore delivers the notice. Then one more job fails for good: the baseline is 1,
+    # not the 5 of the facts of the notice, so this job gives a notice when the gate opens.
+    state = _notices({}, at=T1002 - 60, base={"publish_feed": 2})
+    seen = [
+        (T1002, 5, Delivery.FAILED),
+        (T1002 + 60, 5, Delivery.FAILED),
+        (T1002 + 120, 1, Delivery.SENT),
+        *((T1002 + 120 + 60 * minute, 2, Delivery.SENT) for minute in range(1, 62)),
+    ]
+    sent: list[tuple[float, str]] = []
+    bases: list[dict[str, int] | None] = []
+
+    for now, total, delivery in seen:
+        outcome = check(
+            state,
+            _observed(now, (("publish_feed", total),)),
+            now=now,
+            zone=HELSINKI,
+            audience=AUDIENCE,
+            secrets=SECRETS,
+        )
+        state = outcome.state
+        for message in outcome.send:
+            state = record(state, message.id, delivery, now=now, zone=HELSINKI)
+            if delivery is Delivery.SENT:
+                sent.append((now, message.text))
+        bases.append(state.memory.dead_base)
+        state = finish(state, now=now + 0.4)
+
+    assert bases[2] == {"publish_feed": 1}
+    assert sent == [
+        (T1002 + 120, _n_dead(3)),
+        (
+            T1002 + 120 + DEAD_EVERY,
+            "Unshelve needs a look: 1 job failed for good (publish_feed: 1).\n"
+            "Fix: run docker compose logs --since 2h worker, or open the page /stats.",
+        ),
+    ]
+    assert state.memory.dead_base == {"publish_feed": 2}
+
+
+@pytest.mark.parametrize(
+    "totals",
+    [
+        pytest.param((("publish_feed", math.nan),), id="NaN"),
+        pytest.param((("publish_feed", math.inf),), id="infinity"),
+        pytest.param((("publish_feed", 2.5),), id="2.5"),
+        pytest.param((("publish_feed", -1),), id="-1"),
+        pytest.param((("publish_feed", True),), id="bool"),
+        pytest.param((("publish_feed", "3"),), id="a text"),
+        pytest.param((("publish_feed", 2**63),), id="above a bigint"),
+        pytest.param((("publish_feed", 3), ("publish_feed", 1)), id="a kind twice"),
+        pytest.param(((None, 3),), id="no text as the kind"),
+        pytest.param(((5, 3),), id="a number as the kind"),
+    ],
+)
+def test_check_gives_an_unknown_for_a_strange_kind_or_count_of_the_dead_jobs(
+    totals: tuple[tuple[str, object], ...],
+) -> None:
+    notice = Notice(seen=1, last_at=T1002 - 7200, last_day="2026-11-24")
+    state = _notices({DEAD: notice}, at=T1002 - 60, base={"publish_feed": 2})
+
+    outcome = check(
+        state,
+        _observed(T1002, cast("tuple[tuple[str, int], ...]", totals)),
+        now=T1002,
+        zone=HELSINKI,
+        audience=AUDIENCE,
+        secrets=SECRETS,
+    )
+
+    assert outcome.unknown == ("dead.new: a kind or a count of the dead jobs is strange",)
+    assert outcome.state.memory.dead_base == {"publish_feed": 2}
+    assert outcome.state.notices == {DEAD: notice}
+    assert outcome.send == ()
+
+
+def test_n11_the_reminder_of_a_check_shows_the_texts_of_the_finding_of_the_same_check() -> None:
+    # The worker alert is open and told since Tue 09:05, so the reminder is due at Wed 09:05.
+    # The check at Wed 09:05 finds the worker silent since Tue 09:00: the alert gets the texts of
+    # this finding, and the reminder lists them.
+    now = T0905 + REMIND_EVERY
+    state = _state({KEY: DELIVERED}, at=now - 60)
+    obs = Observation(worker=Liveness(mtime=T0905 - 300), bot=Liveness(mtime=now - 5))
+
+    outcome = check(state, obs, now=now, zone=HELSINKI, audience=AUDIENCE, secrets=SECRETS)
+
+    assert outcome.send == (
+        Outgoing(
+            id=4,
+            kind=Kind.REMINDER,
+            key=None,
+            text="Unshelve reminder: 1 alert still open.\n"
+            "- Open since Tue 24 Nov 09:05 (1 d): the worker gave no sign of life for 1 d. "
+            f"Fix: {FIX}.",
+        ),
+    )
+    assert outcome.state.alerts[KEY].problem == "the worker gave no sign of life for 1 d"
+
+
+def test_n34_the_unknowns_of_a_check_name_an_alert_with_a_record() -> None:
+    state = _state({KEY: DELIVERED}, at=T0905)
+    obs = Observation(worker=None, bot=Liveness(mtime=T0906 - 5))
+
+    outcome = check(state, obs, now=T0906, zone=HELSINKI, audience=AUDIENCE, secrets=SECRETS)
+
+    assert outcome.unknown == ("worker.silent: the liveness file of the worker cannot be read",)
+    assert outcome.state.alerts == {KEY: DELIVERED}
+
+
+def _broken(now: float, error: str, verdict: str) -> Observation:
+    """The check at ``now`` cannot read the database, and the backup failed 30 s ago."""
+    alive = Liveness(mtime=now - 5.0)
+    return Observation(
+        worker=alive,
+        bot=alive,
+        database_error=error,
+        backup=BackupVerdict(ok=False, text=verdict, at=now - 30.0),
+    )
+
+
+def test_check_hides_a_secret_in_the_error_of_the_database_and_in_the_backup_verdict() -> None:
+    error = f"OperationalError: password {VALUE} refused"
+    verdict = f"rclone: token {VALUE} expired\n"
+    seen = [(now, _broken(now, error, verdict)) for now in (T1002, T1002 + 60)]
+
+    _, outcomes = _checks(_state({}, at=T1002 - 60), seen)
+
+    assert [(message.key, message.text) for message in outcomes[1].send] == [
+        (
+            "backup.failed",
+            "Unshelve needs a look: the last backup failed: rclone: token <secret> expired.\n"
+            "Fix: run make backup-status to see why; when the cause is fixed, run make backup.",
+        ),
+        (
+            "database.down",
+            "Unshelve needs a look: the watcher cannot read the database: "
+            "OperationalError: password <secret> refused.\n"
+            "Fix: run docker compose ps db, then run docker compose up -d --wait.",
+        ),
+    ]
+
+
+def test_check_cuts_the_error_of_the_database_to_200_characters() -> None:
+    error = "OperationalError: " + "x" * 400
+    seen = [(now, _broken(now, error, "ok")) for now in (T1002, T1002 + 60)]
+
+    _, outcomes = _checks(_state({}, at=T1002 - 60), seen)
+
+    texts = {message.key: message.text for message in outcomes[1].send}
+    assert texts["database.down"] == (
+        "Unshelve needs a look: the watcher cannot read the database: "
+        f"OperationalError: {'x' * 181}\u2026.\n"
+        "Fix: run docker compose ps db, then run docker compose up -d --wait."
+    )

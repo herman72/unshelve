@@ -2,14 +2,18 @@
 (docs/learn/55, part 6).
 
 A notice uses the form "needs a look", and it never gets "fine again". ``remember`` keeps the
-baseline of the dead jobs, and ``evaluate`` gives one result for each key of ``NOTICES``.
+baseline of the dead jobs, and lowers it after a restore of an older copy of the database.
+``evaluate`` gives the results of the notices first, in the order of ``NOTICES``.
 """
 
+import math
 from decimal import Decimal
+from typing import cast
 from zoneinfo import ZoneInfo
 
 import pytest
 
+from unshelve.contracts.enums import JobKind
 from unshelve.watch.observations import (
     Budget,
     DatabaseView,
@@ -158,6 +162,26 @@ def test_a_budget_that_is_not_a_number_is_unknown(spent: str, limit: str) -> Non
     )
 
 
+@pytest.mark.parametrize(
+    "waiting",
+    [
+        pytest.param(-1, id="-1"),
+        pytest.param(True, id="bool"),
+        pytest.param(2.5, id="a float"),
+        pytest.param(math.nan, id="nan"),
+        pytest.param("3", id="a text"),
+        pytest.param(2**63, id="above a bigint"),
+    ],
+)
+def test_a_strange_count_of_the_waiting_jobs_is_unknown(waiting: object) -> None:
+    for spent in ("0.10", "1.00"):
+        money = _money(spent, waiting=cast("int", waiting))
+
+        assert _results(_view(money=money), base={})[BUDGET_USED] == Unknown(
+            key=BUDGET_USED, why="the count of the waiting jobs is strange"
+        )
+
+
 def test_no_database_makes_each_notice_unknown() -> None:
     obs = Observation(
         worker=None, bot=None, database=None, database_error="OperationalError: refused"
@@ -165,18 +189,18 @@ def test_no_database_makes_each_notice_unknown() -> None:
 
     results = evaluate(obs, Memory(dead_base={"publish_feed": 2}), now=NOW, zone=HELSINKI)
 
-    assert results == {
+    assert {key: results[key] for key in NOTICES} == {
         BUDGET_USED: Unknown(key=BUDGET_USED, why=NO_DATABASE),
         DEAD_NEW: Unknown(key=DEAD_NEW, why=NO_DATABASE),
     }
-    assert list(results) == list(NOTICES)
+    assert list(results)[: len(NOTICES)] == list(NOTICES)
 
 
-def test_evaluate_gives_one_result_for_each_notice_in_the_order_of_notices() -> None:
+def test_evaluate_gives_the_result_of_each_notice_first_in_the_order_of_notices() -> None:
     results = _results(_view(money=_money("0.10")), base={})
 
-    assert list(results) == list(NOTICES)
-    assert [result.key for result in results.values()] == list(NOTICES)
+    assert list(results)[: len(NOTICES)] == list(NOTICES)
+    assert [result.key for result in results.values()] == list(results)
 
 
 # --- R8: dead.new -------------------------------------------------------------------------
@@ -263,7 +287,30 @@ def test_the_newest_error_is_a_detail() -> None:
     )
 
 
-@pytest.mark.parametrize("error", [None, ""], ids=["none", "empty"])
+@pytest.mark.parametrize(
+    ("error", "detail"),
+    [
+        pytest.param(
+            "Provided API key is invalid.",
+            "The last error: Provided API key is invalid.",
+            id="a final period",
+        ),
+        pytest.param(
+            "fatal: one\n  two\t three ",
+            "The last error: fatal: one two three.",
+            id="lines and runs of white space",
+        ),
+    ],
+)
+def test_the_newest_error_is_one_clause(error: str, detail: str) -> None:
+    results = _results(_view(totals=(("publish_feed", 3),), error=error), base={"publish_feed": 2})
+
+    finding = results[DEAD_NEW]
+    assert isinstance(finding, Finding)
+    assert finding.details == (detail,)
+
+
+@pytest.mark.parametrize("error", [None, "", " \n\t "], ids=["none", "empty", "white space"])
 def test_no_error_text_gives_no_detail(error: str | None) -> None:
     results = _results(_view(totals=(("publish_feed", 3),), error=error), base={"publish_feed": 2})
 
@@ -313,6 +360,92 @@ def test_a_later_view_keeps_the_baseline() -> None:
     after = remember(memory, _view(totals=(("publish_feed", 9),)), now=NOW)
 
     assert after == memory
+
+
+def test_f7_a_total_below_the_baseline_lowers_the_baseline_to_it() -> None:
+    # A restore of an older copy of the database: a total is below the baseline. The totals
+    # only grow in normal use, so only a restore lowers the baseline.
+    memory = Memory(dead_base={"enrich_item": 2, "publish_feed": 7})
+
+    after = remember(memory, _view(totals=(("enrich_item", 4), ("publish_feed", 3))), now=NOW)
+
+    assert after.dead_base == {"enrich_item": 2, "publish_feed": 3}
+
+
+def test_f7_a_kind_that_the_totals_do_not_hold_leaves_the_baseline() -> None:
+    memory = Memory(dead_base={"enrich_item": 1, "publish_feed": 7})
+
+    after = remember(memory, _view(totals=(("publish_feed", 7),)), now=NOW)
+
+    assert after.dead_base == {"publish_feed": 7}
+
+
+def test_f7_after_a_restore_the_next_dead_job_is_new() -> None:
+    # Without the lower baseline, the fifth new dead job after the restore would give the
+    # first notice.
+    restored = remember(
+        Memory(dead_base={"publish_feed": 7}), _view(totals=(("publish_feed", 3),)), now=NOW
+    )
+
+    assert _results(_view(totals=(("publish_feed", 4),)), base=restored.dead_base)[
+        DEAD_NEW
+    ] == Finding(
+        key=DEAD_NEW,
+        problem="1 job failed for good (publish_feed: 1)",
+        fix=DEAD_FIX,
+        facts=(("publish_feed", 4),),
+    )
+
+
+STRANGE = "a kind or a count of the dead jobs is strange"
+
+
+@pytest.mark.parametrize(
+    "totals",
+    [
+        pytest.param((("publish_feed", math.nan),), id="NaN"),
+        pytest.param((("publish_feed", math.inf),), id="infinity"),
+        pytest.param((("publish_feed", 2.5),), id="2.5"),
+        pytest.param((("publish_feed", -1),), id="-1"),
+        pytest.param((("publish_feed", True),), id="bool"),
+        pytest.param((("publish_feed", "3"),), id="a text"),
+        pytest.param((("publish_feed", 2**63),), id="above a bigint"),
+        pytest.param((("enrich_item", 3), ("publish_feed", math.nan)), id="one of two kinds"),
+        pytest.param((("publish_feed", 3), ("publish_feed", 1)), id="a kind twice"),
+        pytest.param(((None, 3),), id="no text as the kind"),
+        pytest.param(((5, 3),), id="a number as the kind"),
+    ],
+)
+def test_a_strange_kind_or_count_gives_an_unknown_and_keeps_the_baseline(
+    totals: tuple[tuple[str, object], ...],
+) -> None:
+    memory = Memory(dead_base={"publish_feed": 2})
+    obs = _view(totals=cast("tuple[tuple[str, int], ...]", totals))
+
+    assert remember(memory, obs, now=NOW) is memory
+    assert _results(obs, base=memory.dead_base)[DEAD_NEW] == Unknown(key=DEAD_NEW, why=STRANGE)
+
+
+def test_a_kind_of_the_job_kind_enum_counts_as_its_text() -> None:
+    # The query can give the kinds as members of JobKind, a subclass of str.
+    results = _results(_view(totals=((JobKind.PUBLISH_FEED, 3),)), base={"publish_feed": 2})
+
+    finding = results[DEAD_NEW]
+    assert finding == Finding(
+        key=DEAD_NEW,
+        problem="1 job failed for good (publish_feed: 1)",
+        fix=DEAD_FIX,
+        facts=(("publish_feed", 3),),
+    )
+    assert isinstance(finding, Finding)
+    assert [type(kind) for kind, _ in finding.facts] == [str]
+
+
+def test_a_first_view_with_a_strange_count_sets_no_baseline() -> None:
+    obs = _view(totals=cast("tuple[tuple[str, int], ...]", (("publish_feed", math.nan),)))
+
+    assert remember(Memory(), obs, now=NOW) == Memory()
+    assert _results(obs)[DEAD_NEW] == Unknown(key=DEAD_NEW, why=STRANGE)
 
 
 def test_a_check_with_no_database_sets_no_baseline() -> None:
