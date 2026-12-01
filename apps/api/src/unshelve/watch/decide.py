@@ -4,7 +4,8 @@ send, and when a notice and a reminder go out (docs/learn/55, parts 5 and 6).
 The loop of the watcher calls ``check`` at each check. ``check`` runs these steps:
 
 1. ``prepare`` forgets the alerts of an old audience, and finds a wake check.
-2. ``rules.remember`` keeps the facts that a rule needs from one check to the next.
+2. ``rules.remember`` keeps the facts that a rule needs from one check to the next. The facts of
+   a waiting ``dead.new`` go down to the totals in view (``rules.within_totals``).
 3. ``rules.evaluate`` gives one result for each key, from the observation with no secret.
 4. ``advance`` moves each alert and each notice one step with its result, and it plans the
    reminder. It puts each new message into the outbox, and ``Outcome.send`` holds the outbox in
@@ -55,7 +56,7 @@ from unshelve.watch.limits import (
 from unshelve.watch.messages import PREFIXES, fine_again, needs_a_look, reminder
 from unshelve.watch.observations import Observation
 from unshelve.watch.results import Clear, Finding, Result, Unknown
-from unshelve.watch.rules import BUDGET_USED, DEAD_NEW, NOTICES, evaluate, remember
+from unshelve.watch.rules import BUDGET_USED, DEAD_NEW, NOTICES, evaluate, remember, within_totals
 from unshelve.watch.state import Alert, Kind, Message, Notice, Phase, WatchState
 
 if TYPE_CHECKING:
@@ -121,6 +122,11 @@ def check(
     reminder is rendered again with the same hide, and its cut measures the hidden text.
     ``Outcome.unknown`` holds "key: why" of each unknown result of a key that has an alert or a
     notice.
+
+    After ``remember``, the facts of a waiting ``dead.new`` go down to the totals in view, as
+    the baseline does. Without this step, after a restore of an older copy of the database, the
+    delivery of a notice from before the restore moves the baseline above the totals again, and
+    new dead jobs give no notice.
     """
 
     def hide(text: str) -> str:
@@ -132,7 +138,13 @@ def check(
     at = float(now)
     prepared, wake = prepare(state, now=now, audience=audience)
     memory = remember(prepared.memory, obs, now=now)
-    prepared = prepared.model_copy(update={"memory": memory})
+    waiting = tuple(
+        message.model_copy(update={"facts": within_totals(message.facts, obs)})
+        if message.key == DEAD_NEW
+        else message
+        for message in prepared.outbox
+    )
+    prepared = prepared.model_copy(update={"memory": memory, "outbox": waiting})
     results = evaluate(scrub(obs, secrets), memory, now=now, zone=zone)
     outcome = advance(prepared, results, now=now, zone=zone, wake=wake)
     lines = _lines(outcome.state.alerts, at)
