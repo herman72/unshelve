@@ -1,6 +1,6 @@
 # 55. Who says that it stopped
 
-> Pull requests: [#155](https://github.com/herman72/unshelve/pull/155), [#158](https://github.com/herman72/unshelve/pull/158) for part 3, [#160](https://github.com/herman72/unshelve/pull/160) for part 4, [#161](https://github.com/herman72/unshelve/pull/161) for part 5, and [#165](https://github.com/herman72/unshelve/pull/165) for part 6 · Issue: [#154](https://github.com/herman72/unshelve/issues/154) · Code: [`alive.py`](../../apps/api/src/unshelve/alive.py), [`queue/worker.py`](../../apps/api/src/unshelve/queue/worker.py), [`bot/runner.py`](../../apps/api/src/unshelve/bot/runner.py), the services `worker` and `bot` in [`deploy/compose.yaml`](../../deploy/compose.yaml), [`deploy/Dockerfile.api`](../../deploy/Dockerfile.api), [`watch/hide.py`](../../apps/api/src/unshelve/watch/hide.py), [`watch/limits.py`](../../apps/api/src/unshelve/watch/limits.py), [`watch/observations.py`](../../apps/api/src/unshelve/watch/observations.py), [`watch/format.py`](../../apps/api/src/unshelve/watch/format.py), [`watch/results.py`](../../apps/api/src/unshelve/watch/results.py), [`watch/messages.py`](../../apps/api/src/unshelve/watch/messages.py), [`watch/state.py`](../../apps/api/src/unshelve/watch/state.py), [`watch/decide.py`](../../apps/api/src/unshelve/watch/decide.py), [`watch/rules.py`](../../apps/api/src/unshelve/watch/rules.py) · Tests: [`test_alive.py`](../../apps/api/tests/test_alive.py), [`queue/test_worker_alive.py`](../../apps/api/tests/queue/test_worker_alive.py), [`bot/test_bot_alive.py`](../../apps/api/tests/bot/test_bot_alive.py), [`deploy/test_alive_compose.py`](../../apps/api/tests/deploy/test_alive_compose.py), [`watch/test_hide.py`](../../apps/api/tests/watch/test_hide.py), [`watch/test_pure.py`](../../apps/api/tests/watch/test_pure.py), [`watch/test_format.py`](../../apps/api/tests/watch/test_format.py), [`watch/test_messages.py`](../../apps/api/tests/watch/test_messages.py), [`watch/test_state.py`](../../apps/api/tests/watch/test_state.py), [`watch/test_decide.py`](../../apps/api/tests/watch/test_decide.py), [`watch/test_trace.py`](../../apps/api/tests/watch/test_trace.py), [`watch/test_notices.py`](../../apps/api/tests/watch/test_notices.py), [`watch/test_timelines.py`](../../apps/api/tests/watch/test_timelines.py), [`watch/timeline.py`](../../apps/api/tests/watch/timeline.py)
+> Pull requests: [#155](https://github.com/herman72/unshelve/pull/155), [#158](https://github.com/herman72/unshelve/pull/158) for part 3, [#160](https://github.com/herman72/unshelve/pull/160) for part 4, [#161](https://github.com/herman72/unshelve/pull/161) for part 5, and [#165](https://github.com/herman72/unshelve/pull/165) for part 6 · Issue: [#154](https://github.com/herman72/unshelve/issues/154) · Code: [`alive.py`](../../apps/api/src/unshelve/alive.py), [`queue/worker.py`](../../apps/api/src/unshelve/queue/worker.py), [`bot/runner.py`](../../apps/api/src/unshelve/bot/runner.py), the services `worker` and `bot` in [`deploy/compose.yaml`](../../deploy/compose.yaml), [`deploy/Dockerfile.api`](../../deploy/Dockerfile.api), [`watch/hide.py`](../../apps/api/src/unshelve/watch/hide.py), [`watch/limits.py`](../../apps/api/src/unshelve/watch/limits.py), [`watch/observations.py`](../../apps/api/src/unshelve/watch/observations.py), [`watch/format.py`](../../apps/api/src/unshelve/watch/format.py), [`watch/results.py`](../../apps/api/src/unshelve/watch/results.py), [`watch/messages.py`](../../apps/api/src/unshelve/watch/messages.py), [`watch/state.py`](../../apps/api/src/unshelve/watch/state.py), [`watch/decide.py`](../../apps/api/src/unshelve/watch/decide.py), [`watch/rules.py`](../../apps/api/src/unshelve/watch/rules.py) · Tests: [`test_alive.py`](../../apps/api/tests/test_alive.py), [`queue/test_worker_alive.py`](../../apps/api/tests/queue/test_worker_alive.py), [`bot/test_bot_alive.py`](../../apps/api/tests/bot/test_bot_alive.py), [`deploy/test_alive_compose.py`](../../apps/api/tests/deploy/test_alive_compose.py), [`watch/test_hide.py`](../../apps/api/tests/watch/test_hide.py), [`watch/test_pure.py`](../../apps/api/tests/watch/test_pure.py), [`watch/test_format.py`](../../apps/api/tests/watch/test_format.py), [`watch/test_messages.py`](../../apps/api/tests/watch/test_messages.py), [`watch/test_state.py`](../../apps/api/tests/watch/test_state.py), [`watch/test_decide.py`](../../apps/api/tests/watch/test_decide.py), [`watch/test_trace.py`](../../apps/api/tests/watch/test_trace.py), [`watch/test_notices.py`](../../apps/api/tests/watch/test_notices.py), [`watch/test_rules.py`](../../apps/api/tests/watch/test_rules.py), [`watch/test_timelines.py`](../../apps/api/tests/watch/test_timelines.py), [`watch/timeline.py`](../../apps/api/tests/watch/timeline.py)
 
 ## In one minute
 
@@ -533,6 +533,109 @@ With 10 mistakes that the third review planted, each test still passed. One of t
 
 The other 3 give the same output for each state that the watcher makes in this part. Two of them change how `check` uses the alerts. The rules of this part give no result for an alert.
 
+## 7. A rule needs proof that it is fine again
+
+This example is the case of 2026-11-23 (see "In one minute"), with the times of T1 on Tue 24 Nov 2026. At 02:00, somebody revokes the key of the model. The newest call of the model that worked is at 01:50. An `enrich_item` job tries five times: at 02:03:10, 02:05:10, 02:13:10, 02:45:10 and 03:45:10. Each try gets the error `model: 401 authentication_error: a person must fix it`. The words "a person must fix it" are the *mark of an error* (`MARK`): the error cannot pass until a person acts. At 09:12:25, the owner puts a new key into `.env` and runs `unshelve llm check`. A check runs every 60 s.
+
+The table compares two rules for the alert `model.refused`:
+
+- Rule A: the alert is open while a job with the mark waits.
+- Rule B: the alert is open while a failure with the mark that a check saw is newer than the newest call that worked. [`rules.py`](../../apps/api/src/unshelve/watch/rules.py) has this rule.
+
+The column of rule B comes from a real run of `check`. The column of rule A comes from a real run of a changed copy of the code. In the copy, the rule gives a clear when no job with the mark waits. The tests `test_t1_*` in `test_timelines.py` run the same timeline with rule B.
+
+| Clock | What the check sees | Rule A | Rule B |
+|---|---|---|---|
+| 02:04 | An `enrich_item` job with the mark waits. The newest failure is at 02:03:10 | pending | pending |
+| 02:05 | The same | "needs a look" | "needs a look" |
+| 03:46 | The fifth try at 03:45:10 failed. The step saved the item without a card, and the job is done. No job with the mark waits | closing | open: the failure of 03:45:10 is newer than the call of 01:50 |
+| 03:47 | The same | **"fine again"**: "the Claude API answers again (a call at 01:50 worked)" | open |
+| 09:13 | The call of 09:12:25 worked | no alert | closing |
+| 09:14 | The same | no alert | "fine again": "the Claude API answers again (a call at 09:12 worked). The alert was open for 7 h 9 min." |
+
+Rule A is wrong at 03:47. The job stopped to wait because it gave up, not because the key works. The "fine again" of rule A gives a call at 01:50 as its proof, a call from before the first failure. Its second line is "The jobs that waited try again within 60 min.", but no job waits. The key stays revoked until 09:12.
+
+Rule B keeps the alert open. At 03:46, the alert gets a new line: "1 item was saved without a card. Open it in the web app, and press Process again." The "fine again" of 09:14 has the same line, so the person knows what to repair.
+
+**One question for each rule.** For each alert, ask: "Which fact shows that the part works again?" The end of a *symptom* is not such a fact. A symptom is a sign of a problem, such as a job that waits. A symptom can stop while the problem stays.
+
+| Alert | The fact that closes it | An example of the proof |
+|---|---|---|
+| `worker.silent`, `bot.silent` | A mark of a process that did not stop. By the real clock, the mark is at most 180 s old. It is from the last wake check or later | "a mark at 09:21" |
+| `bot.chats` | At its start, the bot could read each capture chat | "1 of 1" |
+| `database.down` | Each query of the check worked | none |
+| `web.down` | The web app took a connection on port 3000 | none |
+| `model.refused` | A call of the model that is newer than each failure with the mark that a check saw | "a call at 09:12 worked" |
+| `voyage.refused` | A new vector that is newer than each failure with the mark that a check saw | "a vector at 02:23 was stored" |
+| `queue.stuck` | An attempt of a job ended in the last 300 s, or no job is ready for more than 300 s. Each time is from the last wake check or later | "a job ended at 11:20" |
+| `backup.failed` | A verdict of the backup service that says ok and is at most 300 s old | none |
+| `backup.silent` | A verdict of the backup service that is at most 300 s old. It is from the last wake check or later | none |
+
+A part that is not in use gets a clear of its own. An example is "the Claude API is not in use now (UNSHELVE_PROVIDERS is fake)". Nobody can repair an alert about a part that does not run.
+
+**What each signal proves, and when it can lie.** A rule must know both. This table shows the signals of the rules of this part:
+
+| Signal | What it proves | It can lie when |
+|---|---|---|
+| The time of a liveness file | The process gave a sign of life at that time | The loop of the worker turns, but it does no useful work. After a sleep, each file looks old. A clock that is ahead gives the age 0. After the clock went back, an old file can look new |
+| `stopped=` in the liveness file | The process stopped cleanly | A crash writes no `stopped=` |
+| `chats_ready=N/M` | At its start, the bot could read N of the M capture chats | The bot reads it only at its start. A network error at the start counts a chat as not ready |
+| A waiting job with the mark in `last_error` | The last try failed with an error that a person must fix | Each try replaces the text. A try that gets an error with no mark, such as `APIConnectionError`, hides the failure (T20) |
+| A job that is done | Nothing about the result | The last try of a step saves the item without a result, and the job ends normally (T1). A batch gives up after 300 looks with no event (T19) |
+| A `*_failed` event with the mark | An item went on without a result | The text is cut to 300 characters. The mark comes first, so the cut cannot remove it |
+| A row of the model in `llm_calls` | The model gave one answer | A row of another model, from `llm check --model X`. So the query of the check (m6-7d) must read only the rows of `UNSHELVE_LLM_MODEL` |
+| A new row in `chunks` or `goal_vectors` | Voyage made a vector | A goal vector that is made again writes no new row. So the alert can close late, but never early |
+
+**Why the rule remembers the failure.** In T20, the Wi-Fi drops at 02:05:10. Try 2 of the job gets the error `model: APIConnectionError`. Such an error can pass, so it has no mark. Each try replaces the error text of the job. So from 02:05:10 to 02:13:10, no failure with the mark is in view. The newest call that worked is still at 01:50.
+
+The rule keeps the newest failure with the mark that a check saw, `failed_at`, in the state file. At 02:06 and at 02:07, the failure of 02:03:10 is newer than the call of 01:50. So the result is an unknown: "the marked failure left the view, and no success came after it". A changed copy of the code gives a clear when no failure is in view. In a real run of T20, the copy sent a false "fine again" at 02:07 and a new "needs a look" at 02:15. In a real run of T19, the copy sent a false "fine again" on Tue at 02:02. That is 7 h 10 min before the call with the new key.
+
+`failed_at` never goes down. An older failure can come into view again. For example, the job with the newest failure gives up with no event, and an older job with the mark still waits. The rule then still compares the call with the newest failure. A restart and a new audience keep `failed_at`.
+
+Rule B has one limit in T19. Its "fine again" on Tue at 09:14 ends with the line "The jobs that waited try again within 60 min." The line comes from the last finding, at 02:00, when the `collect_batch` job waited. At 02:00:10, that job gave up, so at 09:14 no job tries again. A clear holds no lines, so the "fine again" keeps the lines of the last finding. A comment in `test_timelines.py` names this limit.
+
+**An unknown is not a clear.** While the database is down, the rules of the providers cannot see the jobs. They give an unknown, and an unknown changes no alert. In T18, the alert of the model opened at 15:02, and the database was down from 16:01 to 16:30. The alert stayed open. In a real run of a changed copy, the rules of the providers gave a clear with no view of the database. The alert of the model then got a false "fine again" at 16:02 and a new "needs a look" at 16:32.
+
+A comparison from daily life: a smoke alarm with no battery is silent. The silence does not prove that there is no fire.
+
+**The grace never makes a clear.** A finding uses the age with grace (part 5), and a clear uses the real age. In T11, the worker died at 22:00, before a sleep of 8 h. Its alert opened at 22:05. After the wake check at 07:00:20, the checks at 07:01:20, 07:02:20 and 07:03:20 gave unknowns, and the alert stayed open. At 07:04:20, the check gave a finding again: "the worker gave no sign of life for 9 h 4 min".
+
+**A time from before the wake check gives no clear.** The clock can go back (part 5). In a real run of T6, the clock went back 10 min after the check at 09:10. So the next check, at 09:01 on the new clock, was a wake check. At 09:02, the mark of 09:00 was 2 min old by the real clock. But the worker still hung, and the mark was from before the step.
+
+So a clear about an age also needs a time from the last wake check or later. The checks from 09:01 to 09:04 gave unknowns, and the alert stayed open. A changed copy of the code does not have this condition. In a real run, the copy sent a false "fine again" at 09:03 and a new "needs a look" at 09:06. `bot.chats` and `backup.failed` do not need the condition: a fact closes their alerts.
+
+One limit stays. If the clock goes back by more than the age of the mark, the mark is after the wake check. In a real run of T6, the clock went back 12 min 40 s after the check at 09:11. The wake check was at 08:59:20, before the mark of 09:00. The watcher sent a false "fine again" at 09:01:20 and a new "needs a look" at 09:04:20. A test shows this limit.
+
+**A wrong query gives an unknown.** A rule of a provider reads only an error with the mark. If the error in view has no mark, the query is wrong, and the rule gives an unknown with this reason. It never gives a finding. An example is `Retry("the batch runs")`, a normal wait. The rules write no log line, and each unknown holds its reason. `check` puts the reason into `Outcome.unknown` only when the key has an alert or a notice in the state file. So a wrong query of a provider with no alert leaves no line in `Outcome.unknown`.
+
+**Can the tests fail?** We planted 72 mistakes in `rules.py` and `limits.py`, one at a time. Thirteen come from the plan of the work. Three examples:
+
+- Rule A of the example: 29 tests fail, also 5 tests of T1 and the tests of T19 and T20.
+- A clear when no failure is in view, so the rule does not use `failed_at`: 15 tests fail, also the tests of T19 and T20.
+- `>=` in place of `>`, and `<` in place of `<=`, for the limit of 180 s in `_silent`: 13 tests fail, also the tests of T6, T9, T11, T13 and T17.
+
+The first run found 69 of the 72 mistakes. One missed mistake removes the grace of `queue.stuck` for the oldest ready job, and keeps only the grace for the last end of an attempt. No test had a ready job with no end of an attempt, in the grace of a wake. Another missed mistake is an `evaluate` that reads only `failed_at`, not the failure in view. `check` always runs `remember` before `evaluate`, so only a test of `evaluate` alone can find this mistake. New tests find these two mistakes now.
+
+The third missed mistake is an *equivalent mutant*: a planted mistake that does not change what the code does. Here, the real age can be less than 0. A rule uses a real age only in a comparison with a limit, or in a text after the age passed the limit. So an age less than 0 gives the same result as the age 0.
+
+A planted mistake can also show a weak test. One mistake makes `queue.stuck` ignore each recent end of an attempt. The main test of T4 failed, but the test of the import case passed. That test checked only that no alert opened, and the rule gave unknowns in the grace of the first check. Now the test also checks for a clear at each check, and it fails for this mistake.
+
+Three reviews planted 258 more mistakes: 160, 46 and 52. The third review planted the 10 mistakes that passed in the first review again. In all, 13 different mistakes passed each test. An example: the last sign of life of the bot is 8 h 20 min old, and a wake check came 181 s ago. With the mistake, the text of `bot.silent` said "for 3 min 1 s". That is the age with grace, and the correct text is "for 8 h 20 min", the real age.
+
+New tests find 9 of the 13 mistakes now. Four of the 9 need a file or a text that Unshelve does not write today. For example, one mistake names the time of the file in the text of a clean stop, not the time of the stop. The liveness file gets the two times in one write, so today the two texts are the same.
+
+The other 4 mistakes are equivalent mutants. One of them is the age less than 0 again. Another one removes the grace of `queue.stuck` for the last end of an attempt. The rule comes to this grace only when the end gives no clear: its real age is more than 300 s, or it is from before the last wake check. In both cases, an end in the grace needs a wake in the last 300 s. So the oldest ready job is in the grace too, and the result does not change.
+
+The third one removes the text of the status 403 from the table of the model. The default text is the same text. The last one gives "M of M" as the proof of `bot.chats`, not "N of M". The rule gives this clear only when N is M.
+
+A fourth review attacked the last fixes with 43 more mistakes, and 6 of them passed each test. New tests find 3 of the 6 now. The first is a wake guard that also takes a time 0.5 s before the wake check. The second is a sum of the counts of a kind that comes twice in the dead jobs. The third is a `remember` that reads the error after `scrub` cut it at 200 characters. Unshelve does not write an error with its mark after the cut today.
+
+The other 3 mistakes of the fourth review are equivalent mutants. The reviews also found the case of the clock that went back, and the limit of T19.
+
+A fifth review attacked the checks of strange kinds and counts with 27 more mistakes, and 5 of them passed. New tests find 2 of the 5 now. One planted check refuses a member of `JobKind`, a subclass of `str`. The other one takes an event type with a space at the end. pyright finds one more. The last 2 change no message and no alert: one of them changes only the reason of an unknown in the log.
+
+The fifth review also found a real gap. `str(kind)` made a kind of `None` into the text `"None"`. `remember` then removed each kind of the baseline that the view did not hold. Now a kind that is not a text gives an unknown, and the baseline stays.
+
 ## A choice that we made
 
 **How a process shows that it still works:**
@@ -553,6 +656,7 @@ A file needs no new server and no new connection. The API already has an endpoin
 | When an alert opens | at the second finding in a row | when the condition is true at each evaluation for the duration of `for`, for example `for: 2m` |
 | When it closes | at the second clear in a row | at the first evaluation without the condition, or later with the option `keep_firing_for` |
 | When a rule cannot see the part | an unknown changes nothing | the rule gives no result, and an open alert closes |
+| What closes an alert | positive evidence: a fact that shows that the part works again (part 7) | the end of the condition: a symptom that stops |
 
 The watcher checks every 60 s, so two checks are also a time of about 60 s. A count of checks is easy to test: a test gives a list of results. It needs no clock. An unknown must not close an alert. A rule that cannot see a part has no positive evidence that the part works again.
 
@@ -584,13 +688,16 @@ The watcher checks every 60 s, so two checks are also a time of about 60 s. A co
 
   A second review found two more gaps. In the first gap, no test found a planted mistake: a wake check after the clock went back kept the later start of the grace. With this mistake, the grace of a wake check at 08:21:00 ended at 09:13:40, 52 min 40 s after the check, not 180 s after it. In the second gap, no test checked `finish` alone right after a restart. New tests find both gaps now.
 - **Is the state machine pure?** `test_pure.py` checks that `decide.py` imports no module that does I/O. It also checks that `decide.py` calls no clock. The trace test also makes each clock of the module `time` raise. A planted `now = time.monotonic()` in `is_wake` made 25 tests fail, also two tests of `test_pure.py`. A planted call of `time.monotonic()` that changes no result made 3 tests fail: the two tests of `test_pure.py` and the trace test.
-- **One trace test for all invariants.** An *invariant* is a rule that each step of each trace must keep. One property test makes 500 traces of 1 to 40 steps. The traces have sleeps, slow loop bodies, loop bodies with no check, restarts, failed sends and new audiences. At each step, the test checks 16 invariants against a small *reference model*: a simple copy of the rules in the test. A copy cannot find a design error that it shares with the code. So a second model reads the events of the trace, not the times of the state. The events are a start, a restart, a sleep, a clock that went back and a slow loop body. Each of these events needs a wake check. With the second model alone, the trace test finds the planted `restarted` of the next item. The test takes about 12 s, and the whole file `test_trace.py` takes about 18 s. Alone, the test finds 38 of the 73 planted mistakes of part 5.
+- **One trace test for all invariants.** An *invariant* is a rule that each step of each trace must keep. One property test makes 500 traces of 1 to 40 steps. The traces have sleeps, slow loop bodies, loop bodies with no check, restarts, failed sends and new audiences. At each step, the test checks 16 invariants against a small *reference model*: a simple copy of the rules in the test. A copy cannot find a design error that it shares with the code. So a second model reads the events of the trace, not the times of the state. The events are a start, a restart, a sleep, a clock that went back and a slow loop body. Each of these events needs a wake check. With the second model alone, the trace test finds the planted `restarted` of the next item. The test takes about 12 s, and the whole file `test_trace.py` takes about 25 s. Alone, the test finds 38 of the 73 planted mistakes of part 5.
 - **Does a slow loop body make a wake check?** No. The gap counts from the end of the loop body. The planted gap from the start of the last check made the test with a body of 130 s fail. It also made the trace test fail.
 - **Can a loop body with no check hide the wake check after a start?** No. In a test, the watcher starts again, and its first loop body passes the time limit before its check. The next check is still a wake check, and the closing alert needs two new clears. The trace test makes such loop bodies too, also as the first step and right after a restart. A second test checks that the traces have them. A planted `restarted` that keeps `last_check_at` made 3 tests fail.
 
   A review found a case with the clock. In a test run, the clock went back 150 s, and then the next loop body passed its time limit. The next check was not a wake check, and a closing alert closed with one clear from before the step back and one clear after it. Now case 4 of `is_wake` also finds this case: the end of the last loop body is before the last check.
 
   One limit stays. A loop body with no check ends 60 s after its start, so a smaller step back still hides the wake check. A check at 09:04:00 has a loop body that ends at 09:04:00.4. Then the clock goes back 100 s, and the next loop body passes its time limit at 09:04:20.4. The next check at 09:05:20.4 is not a wake check. Without the body with no check, the same step back gives a wake check. So case 4 finds a step back of more than 120 s plus the time of the last loop body, and a smaller step back of more than 60 s stays hidden. A fix needs the start of each loop body. The watcher of part 8 can give it to `finish` if a test shows the need.
+- **Does a clear of a provider need a newer success?** A property test makes 500 random series of 1 to 5 checks of one provider. Its times can be out of the bound, equal, or 1 s apart. A *reference model* in the test keeps a list of each failure with the mark that a check saw. The code keeps only one time, so the model does not copy the code. At each clear, the success must be newer than each failure in the list. A second property gives a success after each failure, and it expects a clear. The two properties take about 3.4 s.
+- **Does each text fit into one message?** A property test makes 500 random observations of each part. Each problem and each fix must be one line with no final period. Each "needs a look" and each "fine again" must fit into 3500 UTF-16 code units. One more test builds the longest text of a provider: 7 kinds of 64 characters, and counts as large as a bigint of Postgres. Its "needs a look" has 1407 code units.
+- **Are the shared values the same in each place?** Four values of `limits.py` come from other files, and a test pins each of them. `MARK` is `FIX_BY_HAND` of the errors of the providers. `RETRY_WITHIN` is the longest wait of a job of the model. `SILENT_AFTER` is the `--max-age` of the healthcheck of `worker` and `bot` in `deploy/compose.yaml`. `NO_PROGRESS_AFTER` is `LONG_WAIT_SECONDS` of the page `/stats`. The workflow of the API runs for a change in `apps/api` or `deploy`, but not for a change in `apps/web` alone. So a change of `LONG_WAIT_SECONDS` alone does not start this test.
 - **What is not done:**
   - no message to a person yet: the watcher comes later;
   - no restart of an unhealthy container;
@@ -643,12 +750,13 @@ Which test fails? At what time does the early "fine again" go out?
 <details>
 <summary>The answer</summary>
 
-Four tests fail. The last line of the run is `4 failed, 35 passed, 76 deselected in 0.42s`. The time can change from run to run. The four tests are:
+Five tests fail. The last line of the run is `5 failed, 62 passed, 213 deselected in 0.63s`. The time can change from run to run. The five tests are:
 
 - `test_a_wake_check_moves_a_closing_alert_back_to_open`: the timeline of the alert is wrong.
 - `test_a_wake_check_resets_each_phase_and_ignores_each_result[closing]`: the closing alert stays closing.
 - `test_a_wake_check_logs_each_change_of_phase`: the log line `b.closing: closing -> open` is missing.
 - `test_a_wake_check_comes_after_a_restart_also_when_the_first_body_passes_its_bound`: after a restart, the timeline of the alert is wrong in the same way.
+- `test_check_logs_each_change_of_phase_of_a_wake_check`: after a restart, `check` gives no change `worker.silent: closing -> open`.
 
 In the first test, the alert is closing with clear 1 after the check at 22:58:00. Each check after the sleep gives a clear. With `-vv`, the test shows the two timelines:
 
@@ -707,12 +815,15 @@ Without the two lines, the wake check keeps clear 1. So the clear at 07:01:20 is
 | Blind | More than 1800 s passed after the last normal check and after `woke_at`. A blind watcher cannot open an alert |
 | Prefix | The first words of each message: "Unshelve needs a look: ", "Unshelve is fine again: " or "Unshelve reminder: " |
 | Invariant | A rule that each step of each trace must keep |
+| Symptom | A sign of a problem, such as a job that waits. A symptom can stop while the problem stays |
+| Mark of an error | The text "a person must fix it" in an error of a provider (`MARK`). An error with the mark cannot pass without a person |
+| In view | In the rows that the check reads now. A failure can leave the view while the provider still refuses |
 | Equivalent mutant | A planted mistake that does not change what the code does, for each state that the watcher makes. No test of this part can find it |
 
 ## To read more
 
 - [HEALTHCHECK](https://docs.docker.com/reference/dockerfile/#healthcheck), Dockerfile reference. Read the options and the exit codes: 0 is healthy, 1 is unhealthy, 2 is reserved.
-- [Start containers automatically](https://docs.docker.com/engine/containers/start-containers-automatically/), Docker documentation. Read the table of restart policies: each policy acts when a container exits, not when it is unhealthy.
+- [Monitoring Distributed Systems](https://sre.google/sre-book/monitoring-distributed-systems/), chapter 6 of the Google SRE book. Read the parts on symptoms and causes: an alert tells what is broken, and the cause comes after it.
 - [Alerting rules](https://prometheus.io/docs/prometheus/latest/configuration/alerting_rules/), Prometheus documentation. Read about `for` and `keep_firing_for`: they are the debounce of Prometheus, as a duration.
 
 Previous: [53. Fewer minutes of CI](53-fewer-minutes-of-ci.md) · Back to the [list of notes](README.md)
