@@ -44,7 +44,10 @@ A second test drives ``check`` with dead jobs whose totals only grow. Each dead 
 baseline is in exactly one delivered notice, or it is still above the baseline (I6). No text
 holds a secret (I14), each text has at most MESSAGE_CHARS UTF-16 code units, and each time of
 each state stays in [0, LAST_TIME). Some secrets end with the first 8 or more characters of a
-prefix, such as "ab-Unshelve", and each text still starts with its prefix (I16).
+prefix, such as "ab-Unshelve", and each text still starts with its prefix (I16). A third test
+also restores an older copy of the database, so the totals go down. Its reference model gives
+each dead job an id: each dead job is in at most one delivered notice, and a dead job in no
+delivered notice is above the baseline (I6).
 """
 
 import math
@@ -79,15 +82,17 @@ from unshelve.watch.decide import (
     restarted,
 )
 from unshelve.watch.hide import Secrets
-from unshelve.watch.limits import LAST_TIME, MESSAGE_CHARS
+from unshelve.watch.limits import LAST_TIME, MARK, MESSAGE_CHARS
 from unshelve.watch.messages import FINE_AGAIN, NEEDS_A_LOOK, REMINDER
 from unshelve.watch.observations import (
+    BackupVerdict,
     Budget,
     DatabaseView,
     DeadJobs,
     Liveness,
     Observation,
     Queue,
+    Refusals,
 )
 from unshelve.watch.results import Clear, Finding, Result, Unknown
 from unshelve.watch.state import (
@@ -875,6 +880,128 @@ LOOKS = st.builds(
 )
 
 
+@dataclass(frozen=True)
+class Turn:
+    """One loop body with check, for the dead jobs. A restore puts back an older copy of the
+    database: each kind keeps its first ``keep`` dead jobs."""
+
+    dt: float  # from the end of the last loop body to this check
+    deaths: tuple[str, ...]  # the kinds of the jobs that failed for good since the last check
+    keep: int | None  # a restore, or None
+    down: bool  # the check cannot read the database
+    deliveries: tuple[Delivery, ...]
+    restart: bool
+
+
+TURNS = st.builds(
+    Turn,
+    dt=_rarely(
+        st.just(60.0),
+        st.sampled_from([3540.0, 3600.0, 86400.0]) | st.floats(-3600.0, -61.0),
+        one_in=6,
+    ),
+    deaths=_rarely(st.just(()), st.lists(st.sampled_from(JOB_KINDS[:3]), max_size=4).map(tuple), 2),
+    keep=_rarely(st.none(), st.integers(0, 3), one_in=4),
+    down=_rarely(st.just(False), st.just(True), one_in=12),
+    # A failed send is common here: a notice waits over a restore only after failed sends.
+    deliveries=st.lists(
+        st.sampled_from([Delivery.SENT, Delivery.LOGGED, Delivery.FAILED, Delivery.FAILED]),
+        min_size=3,
+        max_size=3,
+    ).map(tuple),
+    restart=_rarely(st.just(False), st.just(True), one_in=25),
+)
+
+
+@given(
+    start=st.sampled_from(STARTS),
+    old=st.dictionaries(st.sampled_from(JOB_KINDS[:3]), st.integers(0, 3), max_size=3),
+    turns=st.lists(TURNS, min_size=20, max_size=40),
+)
+def test_each_dead_job_is_in_one_delivered_notice_also_after_a_restore(
+    start: float, old: dict[str, int], turns: list[Turn]
+) -> None:
+    # The reference model gives each dead job an id. A restore keeps the first jobs of each kind,
+    # and each new dead job gets a new id. The check of a restore sees it before the next dead
+    # job: from the totals alone, no check can tell a restore and a new dead job from a smaller
+    # restore. A notice covers the jobs above the baseline at the check that gave its text. A
+    # dead job is in at most one delivered notice. A dead job that is in no delivered notice
+    # and not in the first view is above the baseline, so a later notice counts it.
+    state = empty()
+    ids = iter(range(10**6))
+    jobs = {kind: [next(ids) for _ in range(count)] for kind, count in old.items()}
+    first: set[int] | None = None  # the dead jobs at the first view of the database
+    told: set[int] = set()
+    cover: set[int] = set()  # the jobs that the text of the waiting notice counts
+    done_at: float | None = None
+    for turn in turns:
+        if turn.restart:
+            state = _exact(restarted(loads(dumps(state))))
+        now = start if done_at is None else done_at + turn.dt
+        restore = turn.keep is not None
+        if turn.keep is not None:
+            for dead in jobs.values():
+                del dead[turn.keep :]
+        else:
+            for kind in turn.deaths:
+                jobs.setdefault(kind, []).append(next(ids))
+        down = turn.down and not restore
+        totals = {kind: len(dead) for kind, dead in jobs.items() if dead}
+        alive = Liveness(mtime=now - 5.0)
+        obs = Observation(
+            worker=alive,
+            bot=alive,
+            database=None
+            if down
+            else DatabaseView(
+                queue=Queue(ready=0, oldest_ready_at=None, newest_attempt_end_at=None),
+                dead=DeadJobs(totals=tuple(sorted(totals.items()))),
+            ),
+            database_error="OperationalError: connection refused" if down else None,
+        )
+        if first is None and not down:
+            first = {job for dead in jobs.values() for job in dead}
+        _, wake = prepare(state, now=now, audience=AUDIENCES[0])
+
+        outcome = check(
+            state, obs, now=now, zone=HELSINKI, audience=AUDIENCES[0], secrets=Secrets()
+        )
+        state = _exact(outcome.state)
+
+        base = state.memory.dead_base or {}
+        new = {
+            kind: count - base.get(kind, 0)
+            for kind, count in totals.items()
+            if count > base.get(kind, 0)
+        }
+        waiting = [message for message in state.outbox if message.key == DEAD]
+        if not waiting:
+            cover = set()
+        elif not wake and not down and new:
+            # A finding at a normal check gives the waiting notice the text of this check.
+            assert _counts(waiting[0].text) == new
+            cover = {job for kind in new for job in jobs[kind][base.get(kind, 0) :]}
+        sent_at = now + 0.4
+        for message, delivery in zip(outcome.send, turn.deliveries, strict=False):
+            state = _exact(record(state, message.id, delivery, now=sent_at, zone=HELSINKI))
+            if delivery is Delivery.FAILED:
+                break
+            if message.key == DEAD:
+                assert cover, "a delivered notice counts a dead job"
+                assert not cover & told, "I6: a dead job is in at most one delivered notice"
+                told |= cover
+                cover = set()
+        if first is not None:
+            base = state.memory.dead_base or {}
+            for kind, dead in jobs.items():
+                for place, job in enumerate(dead, start=1):
+                    assert (job in first or job in told) == (place <= base.get(kind, 0)), (
+                        "I6: a dead job in no delivered notice is above the baseline"
+                    )
+        state = _exact(loads(dumps(finish(state, now=sent_at))))
+        done_at = sent_at
+
+
 @given(
     start=st.sampled_from(STARTS),
     old=st.dictionaries(st.sampled_from(JOB_KINDS), st.integers(0, 3), max_size=3),
@@ -973,14 +1100,67 @@ def test_each_dead_job_is_in_one_delivered_notice_through_check(
         done_at = sent_at
 
 
+# A time that a check reads: a time in the bound, or a strange time out of it. A rule gives an
+# unknown for a time out of the bound, and remember keeps no such time.
+_STRANGE = st.sampled_from([-1.0, math.nan, math.inf, LAST_TIME, 1e300])
+_SEEN = _SOME_TIMES | _STRANGE
+_LIVENESS = st.none() | st.builds(
+    Liveness,
+    mtime=_SEEN,
+    started=st.none() | st.integers(),
+    stopped=st.none() | st.integers(),
+    chats_ready=st.none() | st.tuples(st.integers(-1, 9), st.integers(-1, 9)),
+)
+# The kinds of the jobs that wait, also a long kind, a strange kind and the secret.
+_KIND_COUNTS = st.lists(
+    st.tuples(
+        st.sampled_from(JOB_KINDS) | st.from_regex(r"[a-z]{64}", fullmatch=True) | _TEXTS,
+        st.integers(1, 2**63 - 1) | st.integers(-1, 3),
+    ),
+    max_size=7,
+).map(tuple)
+# The errors of a provider: with the mark and the status, with the secret after the mark, or any
+# error text of a dead job.
+_MARKED = st.sampled_from(
+    [
+        f"model: 401 authentication_error: {MARK}",
+        f"embed: voyage 403: {MARK}: Provided API key is invalid.",
+    ]
+)
+_PROVIDER_ERRORS = st.one_of(
+    _MARKED,
+    _ERRORS.map(lambda error: f"model: 404 not_found_error: {MARK}: {error}"),
+    _ERRORS,
+)
+_REFUSALS = st.builds(
+    Refusals,
+    newest_failure_at=_SEEN,
+    newest_success_at=_SEEN,
+    error=_PROVIDER_ERRORS,
+    waiting=_KIND_COUNTS,
+    next_try_at=_SEEN,
+    last_try_at=_SEEN,
+    gave_up=st.lists(
+        st.tuples(
+            st.sampled_from(["embed_failed", "enrich_failed", "fetch_failed", "score_failed"]),
+            st.integers(1, 2**63 - 1),
+        ),
+        max_size=4,
+    ).map(tuple),
+)
 _OBSERVATIONS = st.builds(
     Observation,
-    worker=st.none(),
-    bot=st.none(),
+    worker=_LIVENESS,
+    bot=_LIVENESS,
     database=st.none()
     | st.builds(
         DatabaseView,
-        queue=st.just(Queue(ready=0, oldest_ready_at=None, newest_attempt_end_at=None)),
+        queue=st.builds(
+            Queue,
+            ready=st.integers(0, 3) | st.integers(),
+            oldest_ready_at=_SEEN,
+            newest_attempt_end_at=_SEEN,
+        ),
         dead=st.builds(
             DeadJobs,
             totals=st.dictionaries(st.sampled_from(JOB_KINDS), st.integers(0, 10**9)).map(
@@ -988,7 +1168,18 @@ _OBSERVATIONS = st.builds(
             ),
             newest_error=_ERRORS,
         ),
+        model=st.none() | _REFUSALS,
+        voyage=st.none() | _REFUSALS,
         budget=_BUDGETS,
+    ),
+    database_error=st.none() | _ERRORS,
+    web_ok=st.none() | st.booleans(),
+    backup=st.none()
+    | st.builds(
+        BackupVerdict,
+        ok=st.booleans(),
+        text=_ERRORS.map(lambda error: error or ""),
+        at=_NOWS | _STRANGE,
     ),
 )
 

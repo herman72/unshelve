@@ -44,3 +44,18 @@ REMIND_EVERY: Final = 86400.0
 # An open alert that no person got for longer than this fails the ping, and so does a watcher
 # with no normal check for longer than this.
 TELL_WITHIN: Final = 1800.0
+
+# The rules.
+# A process with no mark for longer than this gives no sign of life. It is the --max-age of the
+# Docker check of the worker and of the bot (deploy/compose.yaml).
+SILENT_AFTER: Final = 180.0
+# A ready job that waits longer than this, with no end of an attempt in this time, shows no
+# progress. It is LONG_WAIT_SECONDS of the page /stats (apps/web/src/lib/stats.ts).
+NO_PROGRESS_AFTER: Final = 300.0
+# A verdict of the backup service is fresh for this long.
+BACKUP_VERDICT_AGE: Final = 300.0
+# A job that waits after a marked error tries again within this time. It is MODEL_LONGEST_WAIT
+# (pipeline/items.py): a marked error has no retry_after.
+RETRY_WITHIN: Final = 3600.0
+# The mark of an error that a person must fix. It is FIX_BY_HAND (contracts/errors.py).
+MARK: Final = "a person must fix it"

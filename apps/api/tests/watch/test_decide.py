@@ -9,6 +9,7 @@ import math
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
+from typing import cast
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -39,6 +40,7 @@ from unshelve.watch.limits import (
 )
 from unshelve.watch.messages import FINE_AGAIN, NEEDS_A_LOOK, REMINDER
 from unshelve.watch.observations import (
+    BackupVerdict,
     Budget,
     DatabaseView,
     DeadJobs,
@@ -2821,6 +2823,7 @@ def _observed(
     error: str | None = None,
     money: Budget | None = None,
     model: Refusals | None = None,
+    voyage: Refusals | None = None,
 ) -> Observation:
     alive = Liveness(mtime=now - 5.0)
     return Observation(
@@ -2830,6 +2833,7 @@ def _observed(
             queue=Queue(ready=0, oldest_ready_at=None, newest_attempt_end_at=None),
             dead=DeadJobs(totals=totals, newest_kind="publish_feed", newest_error=error),
             model=model,
+            voyage=voyage,
             budget=money,
         ),
     )
@@ -2886,7 +2890,10 @@ def test_d10_check_hides_each_secret_of_the_observation() -> None:
     assert [message.text for message in outcomes[-1].send] == [
         "Unshelve needs a look: 1 job failed for good (publish_feed: 1).\n"
         "The last error: publish: the bot <bot token> and the key <anthropic key> and <secret>.\n"
-        "Fix: run docker compose logs --since 2h worker, or open the page /stats."
+        "Fix: run docker compose logs --since 2h worker, or open the page /stats.",
+        "Unshelve needs a look: the Claude API refuses the key (401 authentication_error).\n"
+        "Fix: put a working ANTHROPIC_API_KEY into .env, run docker compose up -d --wait, "
+        "then run docker compose exec worker unshelve llm check.",
     ]
     assert [
         text for text in texts if VALUE in text or ANTHROPIC_KEY in text or BOT_TOKEN in text
@@ -3083,8 +3090,8 @@ def test_check_hides_a_secret_in_an_alert_that_a_cut_reminder_keeps() -> None:
 
 def test_check_hides_a_secret_in_each_waiting_message_of_an_alert() -> None:
     # A "needs a look" of the web app and a "fine again" of the worker wait, and each holds the
-    # secret. The rules of this check give no result for an alert, but check hides each text of
-    # the outbox.
+    # secret. The rules of this check give no finding, but check hides each text of the
+    # outbox.
     look = OTHER.model_copy(
         update={
             "text": f"Unshelve needs a look: the web app refuses {VALUE}.\n"
@@ -3347,3 +3354,325 @@ def test_after_a_new_audience_check_keeps_the_baseline_and_the_new_chat_gets_the
     assert [_sent(outcome) for outcome in outcomes] == [[], [(4, Kind.NEEDS_A_LOOK, DEAD)]]
     assert outcomes[1].send[0].text == _n_dead(2)
     assert after.memory.dead_base == {"publish_feed": 7}
+
+
+def test_f7_after_a_restore_of_an_older_copy_one_new_dead_job_gives_a_notice() -> None:
+    # The baseline is 7 publish_feed jobs. A restore of an older copy of the database has 3, and
+    # then one more job fails for good.
+    notice = Notice(seen=0, last_at=T1002 - 7200, last_day="2026-11-24")
+    state = _notices({DEAD: notice}, at=T1002 - 60, base={"publish_feed": 7})
+    seen = [
+        (T1002, _observed(T1002, (("publish_feed", 3),))),
+        (T1002 + 60, _observed(T1002 + 60, (("publish_feed", 4),))),
+        (T1002 + 120, _observed(T1002 + 120, (("publish_feed", 4),))),
+    ]
+
+    after, outcomes = _checks(state, seen)
+
+    assert outcomes[0].state.memory.dead_base == {"publish_feed": 3}
+    assert [_sent(outcome) for outcome in outcomes] == [[], [], [(4, Kind.NEEDS_A_LOOK, DEAD)]]
+    assert outcomes[2].send[0].text == (
+        "Unshelve needs a look: 1 job failed for good (publish_feed: 1).\n"
+        "Fix: run docker compose logs --since 2h worker, or open the page /stats."
+    )
+    assert after.memory.dead_base == {"publish_feed": 4}
+
+
+def test_f7_a_notice_from_before_a_restore_moves_the_baseline_only_to_the_totals() -> None:
+    # The baseline is 2 publish_feed jobs, and 3 more fail for good. The notice waits, because
+    # its sends fail. A restore of an older copy of the database has 1 dead job, and the check
+    # of the restore delivers the notice. Then one more job fails for good: the baseline is 1,
+    # not the 5 of the facts of the notice, so this job gives a notice when the gate opens.
+    state = _notices({}, at=T1002 - 60, base={"publish_feed": 2})
+    seen = [
+        (T1002, 5, Delivery.FAILED),
+        (T1002 + 60, 5, Delivery.FAILED),
+        (T1002 + 120, 1, Delivery.SENT),
+        *((T1002 + 120 + 60 * minute, 2, Delivery.SENT) for minute in range(1, 62)),
+    ]
+    sent: list[tuple[float, str]] = []
+    bases: list[dict[str, int] | None] = []
+
+    for now, total, delivery in seen:
+        outcome = check(
+            state,
+            _observed(now, (("publish_feed", total),)),
+            now=now,
+            zone=HELSINKI,
+            audience=AUDIENCE,
+            secrets=SECRETS,
+        )
+        state = outcome.state
+        for message in outcome.send:
+            state = record(state, message.id, delivery, now=now, zone=HELSINKI)
+            if delivery is Delivery.SENT:
+                sent.append((now, message.text))
+        bases.append(state.memory.dead_base)
+        state = finish(state, now=now + 0.4)
+
+    assert bases[2] == {"publish_feed": 1}
+    assert sent == [
+        (T1002 + 120, _n_dead(3)),
+        (
+            T1002 + 120 + DEAD_EVERY,
+            "Unshelve needs a look: 1 job failed for good (publish_feed: 1).\n"
+            "Fix: run docker compose logs --since 2h worker, or open the page /stats.",
+        ),
+    ]
+    assert state.memory.dead_base == {"publish_feed": 2}
+
+
+@pytest.mark.parametrize(
+    "totals",
+    [
+        pytest.param((("publish_feed", math.nan),), id="NaN"),
+        pytest.param((("publish_feed", math.inf),), id="infinity"),
+        pytest.param((("publish_feed", 2.5),), id="2.5"),
+        pytest.param((("publish_feed", -1),), id="-1"),
+        pytest.param((("publish_feed", True),), id="bool"),
+        pytest.param((("publish_feed", "3"),), id="a text"),
+        pytest.param((("publish_feed", 2**63),), id="above a bigint"),
+        pytest.param((("publish_feed", 3), ("publish_feed", 1)), id="a kind twice"),
+        pytest.param(((None, 3),), id="no text as the kind"),
+        pytest.param(((5, 3),), id="a number as the kind"),
+    ],
+)
+def test_check_gives_an_unknown_for_a_strange_kind_or_count_of_the_dead_jobs(
+    totals: tuple[tuple[str, object], ...],
+) -> None:
+    notice = Notice(seen=1, last_at=T1002 - 7200, last_day="2026-11-24")
+    state = _notices({DEAD: notice}, at=T1002 - 60, base={"publish_feed": 2})
+
+    outcome = check(
+        state,
+        _observed(T1002, cast("tuple[tuple[str, int], ...]", totals)),
+        now=T1002,
+        zone=HELSINKI,
+        audience=AUDIENCE,
+        secrets=SECRETS,
+    )
+
+    assert outcome.unknown == ("dead.new: a kind or a count of the dead jobs is strange",)
+    assert outcome.state.memory.dead_base == {"publish_feed": 2}
+    assert outcome.state.notices == {DEAD: notice}
+    assert outcome.send == ()
+
+
+def test_n11_the_reminder_of_a_check_shows_the_texts_of_the_finding_of_the_same_check() -> None:
+    # The worker alert is open and told since Tue 09:05, so the reminder is due at Wed 09:05.
+    # The check at Wed 09:05 finds the worker silent since Tue 09:00: the alert gets the texts of
+    # this finding, and the reminder lists them.
+    now = T0905 + REMIND_EVERY
+    state = _state({KEY: DELIVERED}, at=now - 60)
+    obs = Observation(worker=Liveness(mtime=T0905 - 300), bot=Liveness(mtime=now - 5))
+
+    outcome = check(state, obs, now=now, zone=HELSINKI, audience=AUDIENCE, secrets=SECRETS)
+
+    assert outcome.send == (
+        Outgoing(
+            id=4,
+            kind=Kind.REMINDER,
+            key=None,
+            text="Unshelve reminder: 1 alert still open.\n"
+            "- Open since Tue 24 Nov 09:05 (1 d): the worker gave no sign of life for 1 d. "
+            f"Fix: {FIX}.",
+        ),
+    )
+    assert outcome.state.alerts[KEY].problem == "the worker gave no sign of life for 1 d"
+
+
+def test_n34_the_unknowns_of_a_check_name_an_alert_with_a_record() -> None:
+    state = _state({KEY: DELIVERED}, at=T0905)
+    obs = Observation(worker=None, bot=Liveness(mtime=T0906 - 5))
+
+    outcome = check(state, obs, now=T0906, zone=HELSINKI, audience=AUDIENCE, secrets=SECRETS)
+
+    assert outcome.unknown == ("worker.silent: the liveness file of the worker cannot be read",)
+    assert outcome.state.alerts == {KEY: DELIVERED}
+
+
+def _broken(now: float, error: str, verdict: str) -> Observation:
+    """The check at ``now`` cannot read the database, and the backup failed 30 s ago."""
+    alive = Liveness(mtime=now - 5.0)
+    return Observation(
+        worker=alive,
+        bot=alive,
+        database_error=error,
+        backup=BackupVerdict(ok=False, text=verdict, at=now - 30.0),
+    )
+
+
+def test_check_hides_a_secret_in_the_error_of_the_database_and_in_the_backup_verdict() -> None:
+    error = f"OperationalError: password {VALUE} refused"
+    verdict = f"rclone: token {VALUE} expired\n"
+    seen = [(now, _broken(now, error, verdict)) for now in (T1002, T1002 + 60)]
+
+    _, outcomes = _checks(_state({}, at=T1002 - 60), seen)
+
+    assert [(message.key, message.text) for message in outcomes[1].send] == [
+        (
+            "backup.failed",
+            "Unshelve needs a look: the last backup failed: rclone: token <secret> expired.\n"
+            "Fix: run make backup-status to see why; when the cause is fixed, run make backup.",
+        ),
+        (
+            "database.down",
+            "Unshelve needs a look: the watcher cannot read the database: "
+            "OperationalError: password <secret> refused.\n"
+            "Fix: run docker compose ps db, then run docker compose up -d --wait.",
+        ),
+    ]
+
+
+def test_check_cuts_the_error_of_the_database_to_200_characters() -> None:
+    error = "OperationalError: " + "x" * 400
+    seen = [(now, _broken(now, error, "ok")) for now in (T1002, T1002 + 60)]
+
+    _, outcomes = _checks(_state({}, at=T1002 - 60), seen)
+
+    texts = {message.key: message.text for message in outcomes[1].send}
+    assert texts["database.down"] == (
+        "Unshelve needs a look: the watcher cannot read the database: "
+        f"OperationalError: {'x' * 181}\u2026.\n"
+        "Fix: run docker compose ps db, then run docker compose up -d --wait."
+    )
+
+
+ERROR_401 = "model: 401 authentication_error: a person must fix it"
+N_401 = (
+    "Unshelve needs a look: the Claude API refuses the key (401 authentication_error).\n"
+    "Fix: put a working ANTHROPIC_API_KEY into .env, run docker compose up -d --wait, "
+    "then run docker compose exec worker unshelve llm check."
+)
+
+
+def test_check_hides_a_secret_in_the_errors_of_the_providers_and_still_reads_the_status() -> None:
+    # A key of Anthropic in the error of the model, and a value in the error of Voyage. scrub
+    # hides them, and the mark and the status stay.
+    model = Refusals(
+        newest_failure_at=T1002 - 600,
+        newest_success_at=T1002 - 3600,
+        error=f"{ERROR_401}: {ANTHROPIC_KEY}",
+    )
+    voyage = Refusals(
+        newest_failure_at=T1002 - 600,
+        newest_success_at=None,
+        error=f"embed: voyage 403: a person must fix it: {VALUE}",
+    )
+    seen = [(now, _observed(now, (), model=model, voyage=voyage)) for now in (T1002, T1002 + 60)]
+
+    _, outcomes = _checks(_state({}, at=T1002 - 60), seen)
+
+    assert [(message.key, message.text) for message in outcomes[1].send] == [
+        (MODEL, N_401),
+        (
+            "voyage.refused",
+            "Unshelve needs a look: Voyage refuses the key (voyage 403).\n"
+            "Fix: put a working VOYAGE_API_KEY into .env, run docker compose up -d --wait, "
+            "then run docker compose exec worker unshelve embeddings backfill.",
+        ),
+    ]
+    assert [text for text in _texts(outcomes) if VALUE in text or ANTHROPIC_KEY in text] == []
+
+
+def test_check_hides_a_secret_in_the_kind_of_a_waiting_job() -> None:
+    # A secret of small letters and digits has the form of a kind. scrub hides the error texts
+    # only, and the second run of hide_secrets hides the kind in the details.
+    secret = "q7" * 20
+    model = Refusals(
+        newest_failure_at=T1002 - 110,
+        newest_success_at=None,
+        error=ERROR_401,
+        waiting=((secret, 1),),
+        next_try_at=T1002 + 120,
+        last_try_at=T1002 + 120,
+    )
+    seen = [(now, _observed(now, (), model=model)) for now in (T1002, T1002 + 60)]
+
+    _, outcomes = _checks(_state({}, at=T1002 - 60), seen, secrets=Secrets((secret,)))
+
+    assert [message.text for message in outcomes[1].send] == [
+        N_401.replace(".\nFix:", ".\n1 <secret> job waits. Its next try is at 10:04.\nFix:")
+    ]
+
+
+def _failed(state: WatchState, at: float) -> WatchState:
+    """``state`` with a marked failure of the model at ``at`` that a check saw."""
+    memory = state.memory.model_copy(update={"failed_at": {MODEL: at}})
+    return state.model_copy(update={"memory": memory})
+
+
+def test_check_keeps_the_newest_failure_that_a_check_saw_when_an_older_one_is_in_view() -> None:
+    # A check saw the failure of 10:02. Now only a failure of 09:52 is in view, and the newest
+    # success is at 09:57: it is older than the failure of 10:02.
+    model = Refusals(newest_failure_at=T1002 - 600, newest_success_at=T1002 - 300, error=ERROR_401)
+    now = T1002 + 60
+
+    outcome = check(
+        _failed(_state({}, at=T1002), T1002),
+        _observed(now, (), model=model),
+        now=now,
+        zone=HELSINKI,
+        audience=AUDIENCE,
+        secrets=SECRETS,
+    )
+
+    assert outcome.state.memory.failed_at == {MODEL: T1002}
+    assert outcome.state.alerts == {
+        MODEL: Alert(
+            phase=Phase.PENDING,
+            seen=1,
+            problem="the Claude API refuses the key (401 authentication_error)",
+            fix=MODEL_FOUND.fix,
+        )
+    }
+
+
+def test_check_keeps_a_marked_failure_when_the_mark_is_after_the_cut() -> None:
+    # The mark of the error comes after the cut at 200 characters. remember reads the error before
+    # the cut, so the failure of 10:01 counts. The success of 09:57 is older: it gives no clear.
+    error = "x" * 250 + " " + ERROR_401
+    model = Refusals(newest_failure_at=T1002 - 60, newest_success_at=T1002 - 300, error=error)
+
+    outcome = check(
+        _failed(_state({}, at=T1002 - 60), T1002 - 600),
+        _observed(T1002, (), model=model),
+        now=T1002,
+        zone=HELSINKI,
+        audience=AUDIENCE,
+        secrets=SECRETS,
+    )
+
+    assert outcome.state.memory.failed_at == {MODEL: T1002 - 60}
+    later = Refusals(newest_failure_at=None, newest_success_at=T1002 - 300)
+    assert evaluate(
+        _observed(T1002 + 60, (), model=later), outcome.state.memory, now=T1002 + 60, zone=HELSINKI
+    )[MODEL] == Unknown(
+        key=MODEL, why="the marked failure left the view, and no success came after it"
+    )
+
+
+@pytest.mark.parametrize("audience", [AUDIENCE, NEW_BOT])
+@pytest.mark.parametrize("restart", [False, True], ids=["no restart", "a restart"])
+def test_a_restart_and_a_new_audience_keep_the_failures_that_a_check_saw(
+    audience: str, restart: bool
+) -> None:
+    # The failure of 10:02 left the view, and no success came after it. Only the memory of the
+    # failure keeps the alert from a clear by the success of 09:57.
+    state = _failed(_state({}, at=T1002), T1002)
+    model = Refusals(newest_failure_at=None, newest_success_at=T1002 - 300)
+    now = T1002 + 60
+
+    outcome = check(
+        restarted(state) if restart else state,
+        _observed(now, (), model=model),
+        now=now,
+        zone=HELSINKI,
+        audience=audience,
+        secrets=SECRETS,
+    )
+
+    assert outcome.state.memory.failed_at == {MODEL: T1002}
+    assert evaluate(_observed(now, (), model=model), outcome.state.memory, now=now, zone=HELSINKI)[
+        MODEL
+    ] == Unknown(key=MODEL, why="the marked failure left the view, and no success came after it")
